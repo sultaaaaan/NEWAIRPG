@@ -31,6 +31,8 @@ enum Mode { FOLLOW, FREE }
 @export var zoom_smoothing: float = 12.0
 
 @export_group("Free Pan")
+## Панорамирование клавишами (WASD/стрелки). Мастер может отключить его, пока ведёт вселённого NPC.
+@export var pan_input_enabled: bool = true
 @export var pan_speed: float = 18.0
 @export var pan_smoothing: float = 12.0
 @export var pan_bounds_min: Vector2 = Vector2(-20.0, -20.0)
@@ -219,6 +221,8 @@ func _clamp_focus(point: Vector3) -> Vector3:
 
 
 func _apply_keyboard_pan(delta: float) -> void:
+	if not pan_input_enabled:
+		return
 	var pan_input: Vector2 = Input.get_vector(
 		pan_left_action, pan_right_action, pan_up_action, pan_down_action
 	)

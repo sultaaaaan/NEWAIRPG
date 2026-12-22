@@ -1,0 +1,20 @@
+[gd_resource type="Resource" script_class="NpcData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/world/npc_data.gd" id="1_npc"]
+
+[resource]
+script = ExtResource("1_npc")
+id = "npc_merchant"
+display_name = "Торговец"
+description = "Стоит у восточных ящиков и присматривает за товаром. Никуда не ходит; Мастер может вселиться и сдвинуть его с места."
+hd = 1
+hp = 4
+armor_class = 11
+attack_bonus = 1
+damage_sides = 4
+morale = 6
+move_speed = 3.0
+color = Color(0.88, 0.7, 0.32, 1)
+spawn_cell = Vector2i(4, 3)
+patrol_cells = Array[Vector2i]([])
+tags = Array[String](["merchant", "crossroads"])

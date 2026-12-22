@@ -6,18 +6,26 @@ extends Node
 ## готовность, старт сессии и приём/отключение участников. Синхронизация движения — M1.2.
 ## M1.4: бой v0 — серверный Encounter, триггер встречи в исследовании, RPC боевых намерений
 ## и полный снапшот боя (encounter_changed ≈ после каждого изменения).
+## M1.5: GM-консоль v0 — NPC/объекты мира (WorldEntityRegistry), пауза симуляции, вселение в NPC
+## с ручным ведением, сообщения игрокам, арбитраж Knave (GmService), журнал бросков для Мастера.
 
 
 signal state_changed(snapshot: Dictionary)
 signal session_started(info: Dictionary)
 signal session_ended(reason: String, was_error: bool)
 signal error_occurred(message: String)
-## Частые снапшоты движения (≈20 Гц): { "tick": int, "heroes": { peer_id: {p, v, yaw, ack} } }.
+## Частые снапшоты движения (≈20 Гц): { "tick": int, "heroes": { peer_id: {p, v, yaw, ack} }, "npcs": { id: {p, v, yaw} } }.
 signal world_state_changed(world_snapshot: Dictionary)
 ## M1.3: снапшот партии — черновики создания и готовые герои: { "drafts": {...}, "heroes": {...} }.
 signal hero_roster_changed(hero_roster: Dictionary)
 ## M1.4: снапшот боя (Encounter.get_snapshot()); приходит после каждого изменения боя (reliable).
 signal encounter_changed(encounter_snapshot: Dictionary)
+## M1.5: надёжный снапшот мира — NPC, объекты, пауза, владение NPC (WorldEntityRegistry.get_snapshot() + paused).
+signal world_info_changed(world_info: Dictionary)
+## M1.5: снапшот для Мастера — журнал бросков, журнал действий GM, реакция NPC, итог арбитража (только GM).
+signal gm_changed(gm_snapshot: Dictionary)
+## M1.5: сообщение/уведомление от Мастера всем игрокам (баннер в HUD).
+signal gm_notice(text: String)
 
 enum Mode { NONE, HOST, CLIENT }
 enum Phase { OFFLINE, CONNECTING, LOBBY, IN_SESSION }
@@ -46,6 +54,11 @@ const RPC_HERO_ITEM_ACTION: StringName = &"_rpc_hero_item_action"
 const RPC_SYNC_HERO_ROSTER: StringName = &"_rpc_sync_hero_roster"
 const RPC_COMBAT_ACTION: StringName = &"_rpc_combat_action"
 const RPC_SYNC_ENCOUNTER: StringName = &"_rpc_sync_encounter"
+const RPC_GM_COMMAND: StringName = &"_rpc_gm_command"
+const RPC_GM_NPC_INPUT: StringName = &"_rpc_gm_npc_input"
+const RPC_SYNC_WORLD_INFO: StringName = &"_rpc_sync_world_info"
+const RPC_SYNC_GM: StringName = &"_rpc_sync_gm"
+const RPC_GM_NOTICE: StringName = &"_rpc_gm_notice"
 
 var mode: Mode = Mode.NONE
 var phase: Phase = Phase.OFFLINE
@@ -59,6 +72,10 @@ var latest_world_snapshot: Dictionary = {}
 var latest_hero_roster: Dictionary = {}
 ## Последний полученный снапшот боя (M1.4); пустой словарь, пока боёв не было; status: idle/active/ended.
 var latest_encounter: Dictionary = {}
+## M1.5: последний надёжный снапшот мира (NPC, объекты, пауза); пустой, пока сессия не активна.
+var latest_world_info: Dictionary = {}
+## M1.5: последний снапшот для Мастера (журнал бросков и действий GM, реакция NPC); заполняется только у GM.
+var latest_gm: Dictionary = {}
 
 var _session_service: SessionService = null
 var _movement_sim: MovementSimulation = null
@@ -66,6 +83,10 @@ var _hero_roster: HeroRoster = null
 var _encounter: Encounter = null
 var _encounter_outcome_emitted: bool = false
 var _trigger_consumed: bool = false
+var _world: WorldEntityRegistry = null
+var _gm: GmService = null
+var _last_pause_emitted: bool = false
+var _last_gm_npc_input_seq: int = 0
 var _world_snapshot_accumulator: float = 0.0
 var _pending_display_name: String = ""
 var _pending_role_key: StringName = &""
@@ -82,12 +103,18 @@ func _ready() -> void:
 func _physics_process(delta: float) -> void:
 	if mode != Mode.HOST or phase != Phase.IN_SESSION or _movement_sim == null:
 		return
-	if _encounter != null and _encounter.is_active():
-		# Бой пошаговый: свободное движение в исследовании заморожено, тикает только таймер хода.
-		_encounter.step(delta)
-	else:
+	var gm_paused: bool = _gm != null and _gm.paused
+	var encounter_active: bool = _encounter != null and _encounter.is_active()
+	if encounter_active:
+		# Бой пошаговый: свободное движение в исследовании заморожено; таймер хода стоит на паузе Мастера.
+		if not gm_paused:
+			_encounter.step(delta)
+	elif not gm_paused:
 		_movement_sim.step(delta)
 		_check_encounter_trigger()
+	if _world != null:
+		# Патруль NPC стоит на паузе и во время боя; вселённый NPC идёт по ручному вводу Мастера всегда.
+		_world.step(delta, not gm_paused and not encounter_active)
 	_world_snapshot_accumulator += delta
 	if _world_snapshot_accumulator >= WORLD_SNAPSHOT_INTERVAL:
 		_world_snapshot_accumulator -= WORLD_SNAPSHOT_INTERVAL
@@ -213,8 +240,19 @@ func start_session() -> void:
 	_encounter_outcome_emitted = false
 	_trigger_consumed = false
 	latest_encounter = {}
+	# M1.5: NPC/объекты мира и сервис команд Мастера.
+	_world = WorldEntityRegistry.new()
+	_world.configure()
+	_gm = GmService.new()
+	_gm.configure(_world, _hero_roster)
+	_last_pause_emitted = false
+	_last_gm_npc_input_seq = 0
+	latest_world_info = {}
+	latest_gm = {}
 	_server_broadcast_snapshot()
 	_broadcast_hero_roster()
+	_broadcast_world_info()
+	_broadcast_gm_snapshot()
 
 
 ## Отправить ввод движения героя (мировое направление XZ; сервер ограничивает длину и скорость).
@@ -239,7 +277,8 @@ func _apply_move_input(peer_id: int, input_seq: int, direction: Vector2) -> void
 	if _movement_sim == null:
 		return
 	var effective: Vector2 = direction
-	if _encounter != null and _encounter.is_active():
+	if (_encounter != null and _encounter.is_active()) or (_gm != null and _gm.paused):
+		# Бой или пауза Мастера: свободное движение в исследовании заморожено.
 		effective = Vector2.ZERO
 	elif _hero_roster != null:
 		# Герой без сознания/погибший (лист создан и HP ≤ 0) не двигается; черновик без листа ходить может.
@@ -364,6 +403,59 @@ func _send_combat_action(action: String, payload: Dictionary) -> void:
 		rpc_id(HOST_PEER_ID, RPC_COMBAT_ACTION, action, payload)
 
 
+## --- M1.5: команды Мастера (GM-консоль v0) ---
+
+## Отправить команду Мастера (роль gm; сервер проверяет отправителя по get_remote_sender_id()).
+## Действия: pause, message, possess, release, spawn_prop, spawn_npc, remove_entity,
+## arbiter_advantage, arbiter_clear, arbiter_check, arbiter_stunt, arbiter_morale, arbiter_reaction.
+func gm_command(action: String, payload: Dictionary = {}) -> void:
+	if mode == Mode.NONE or phase != Phase.IN_SESSION:
+		_report_local_error("Команды Мастера доступны только в активной сессии")
+		return
+	if mode == Mode.HOST:
+		_server_handle_gm_command(HOST_PEER_ID, action, payload)
+	else:
+		rpc_id(HOST_PEER_ID, RPC_GM_COMMAND, action, payload)
+
+
+## Ручной ввод вселённого NPC (мировое направление XZ; unreliable_ordered, канал 1).
+func send_gm_npc_input(input_seq: int, direction: Vector3) -> void:
+	if phase != Phase.IN_SESSION or input_seq <= 0:
+		return
+	if is_nan(direction.x) or is_nan(direction.z) or is_inf(direction.x) or is_inf(direction.z):
+		return
+	var wire_direction: Vector2 = Vector2(direction.x, direction.z)
+	if wire_direction.length_squared() > 1.0:
+		wire_direction = wire_direction.normalized()
+	if mode == Mode.HOST:
+		_apply_gm_npc_input(HOST_PEER_ID, input_seq, wire_direction)
+	elif mode == Mode.CLIENT:
+		rpc_id(HOST_PEER_ID, RPC_GM_NPC_INPUT, input_seq, wire_direction)
+
+
+## Id NPC, в которого вселён Мастер (по последнему надёжному снапшоту мира); "" — никто не вселён.
+func get_possessed_npc_id() -> String:
+	return str(latest_world_info.get("possessed", ""))
+
+
+## Стоит ли симуляция на паузе, поставленной Мастером (по последнему надёжному снапшоту мира).
+func is_paused_by_gm() -> bool:
+	return bool(latest_world_info.get("paused", false))
+
+
+func _apply_gm_npc_input(peer_id: int, input_seq: int, direction: Vector2) -> void:
+	if _world == null or _session_service == null:
+		return
+	if _role_of(peer_id) != SessionService.ROLE_GM:
+		return
+	if _world.get_possessed_npc_id().is_empty():
+		return
+	if input_seq <= _last_gm_npc_input_seq:
+		return
+	_last_gm_npc_input_seq = input_seq
+	_world.set_manual_input(Vector3(direction.x, 0.0, direction.y))
+
+
 ## Выйти из сессии (клиент) или закрыть сервер (хост).
 func leave_session(notice: String = "") -> void:
 	if mode == Mode.NONE:
@@ -471,6 +563,22 @@ func _rpc_combat_action(action: String, payload: Dictionary) -> void:
 	_server_handle_combat_action(multiplayer.get_remote_sender_id(), action, payload)
 
 
+## Команда Мастера: reliable, канал 0; роль отправителя проверяется на сервере.
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_gm_command(action: String, payload: Dictionary) -> void:
+	if mode != Mode.HOST or phase != Phase.IN_SESSION or _gm == null:
+		return
+	_server_handle_gm_command(multiplayer.get_remote_sender_id(), action, payload)
+
+
+## Ручной ввод вселённого NPC: unreliable_ordered, канал 1; только от Мастера.
+@rpc("any_peer", "call_remote", "unreliable_ordered", 1)
+func _rpc_gm_npc_input(input_seq: int, direction: Vector2) -> void:
+	if mode != Mode.HOST or phase != Phase.IN_SESSION or _world == null:
+		return
+	_apply_gm_npc_input(multiplayer.get_remote_sender_id(), input_seq, direction)
+
+
 @rpc("any_peer", "call_remote", "reliable")
 func _rpc_hero_swap_abilities(first: String, second: String) -> void:
 	if not _can_handle_hero_rpc():
@@ -553,6 +661,30 @@ func _rpc_sync_encounter(encounter_snapshot: Dictionary) -> void:
 	if mode != Mode.CLIENT or phase != Phase.IN_SESSION:
 		return
 	_apply_encounter(encounter_snapshot)
+
+
+## Надёжный снапшот мира (M1.5): NPC, объекты, пауза, владение NPC.
+@rpc("authority", "call_remote", "reliable")
+func _rpc_sync_world_info(world_info: Dictionary) -> void:
+	if mode != Mode.CLIENT or phase != Phase.IN_SESSION:
+		return
+	_apply_world_info(world_info)
+
+
+## Снапшот для Мастера (M1.5): журнал бросков/действий, реакция. Отправляется только роли gm.
+@rpc("authority", "call_remote", "reliable")
+func _rpc_sync_gm(gm_snapshot: Dictionary) -> void:
+	if mode != Mode.CLIENT or phase != Phase.IN_SESSION:
+		return
+	_apply_gm(gm_snapshot)
+
+
+## Сообщение/уведомление от Мастера всем игрокам.
+@rpc("authority", "call_remote", "reliable")
+func _rpc_gm_notice(text: String) -> void:
+	if mode != Mode.CLIENT or phase != Phase.IN_SESSION:
+		return
+	gm_notice.emit(text)
 
 
 ## --- Внутренние обработчики сервера ---
@@ -650,6 +782,8 @@ func _broadcast_world_snapshot() -> void:
 	if _movement_sim == null or _session_service == null:
 		return
 	var world_snapshot: Dictionary = _movement_sim.build_snapshot()
+	if _world != null:
+		world_snapshot["npcs"] = _world.build_motion_snapshot().get("npcs", {})
 	latest_world_snapshot = world_snapshot
 	world_state_changed.emit(world_snapshot)
 	if mode != Mode.HOST:
@@ -668,6 +802,8 @@ func _broadcast_hero_roster() -> void:
 		return
 	var roster_snapshot: Dictionary = _hero_roster.get_snapshot()
 	_apply_hero_roster(roster_snapshot)
+	# Журнал бросков пополняется при создании героев и находках — обновляем снимок для Мастера.
+	_broadcast_gm_snapshot()
 	if mode != Mode.HOST:
 		return
 	var connected_peers: PackedInt32Array = multiplayer.get_peers()
@@ -735,9 +871,11 @@ func _start_encounter(definition: EncounterData) -> bool:
 		var state: HeroMotionState = _movement_sim.get_hero_state(hero.peer_id)
 		if state != null:
 			positions[hero.peer_id] = state.position
+	# Клетки блокирующих объектов, заспавненных Мастером, непроходимы и в бою.
+	var blocking_props: Array[Vector2i] = _world.blocking_cells() if _world != null else []
 	var encounter: Encounter = Encounter.new()
 	encounter.changed.connect(_on_encounter_changed)
-	var start_error: String = encounter.start(definition, _hero_roster, _hero_roster.get_dice(), positions)
+	var start_error: String = encounter.start(definition, _hero_roster, _hero_roster.get_dice(), positions, blocking_props)
 	if not start_error.is_empty():
 		_report_local_error(start_error)
 		return false
@@ -751,7 +889,7 @@ func _start_encounter(definition: EncounterData) -> bool:
 		_movement_sim.place_hero(hero.peer_id, GridMetrics.cell_center(combatant.cell), combatant.yaw)
 	_broadcast_world_snapshot()
 	EventBus.encounter_started.emit(hash(definition.id))
-	EventBus.simulation_pause_changed.emit(true)
+	_update_pause_signal()
 	_broadcast_encounter()
 	# Находки у места встречи (книги заклинаний) меняют инвентарь героев — обновляем и ростер.
 	_broadcast_hero_roster()
@@ -775,10 +913,11 @@ func _on_encounter_changed() -> void:
 		if not _encounter_outcome_emitted:
 			_encounter_outcome_emitted = true
 			EventBus.encounter_ended.emit(hash(_encounter.encounter_id), StringName(_encounter.outcome))
-			EventBus.simulation_pause_changed.emit(false)
+			_update_pause_signal()
 		_broadcast_world_snapshot()
 	_broadcast_encounter()
 	_broadcast_hero_roster()
+	_broadcast_gm_snapshot()
 
 
 func _encounter_id_definition_oneshot() -> bool:
@@ -840,6 +979,122 @@ func _server_handle_combat_action(peer_id: int, action: String, payload: Diction
 			action_error = "Неизвестное боевое действие: %s" % action
 	if not action_error.is_empty():
 		_deliver_action_error(peer_id, action_error)
+
+
+## --- M1.5: серверные обработчики команд Мастера и снапшоты мира ---
+
+func _server_handle_gm_command(peer_id: int, action: String, payload: Dictionary) -> void:
+	if phase != Phase.IN_SESSION or _gm == null or _world == null:
+		_deliver_action_error(peer_id, "Сессия не активна")
+		return
+	if _role_of(peer_id) != SessionService.ROLE_GM:
+		_deliver_action_error(peer_id, "Команды Мастера доступны только Мастеру")
+		return
+	var result: Dictionary = _gm.execute(action, payload, _encounter)
+	if not bool(result.get("ok", false)):
+		_deliver_action_error(peer_id, str(result.get("error", "Команда Мастера отклонена")))
+		return
+	var notice: String = str(result.get("notice", ""))
+	if not notice.is_empty():
+		_broadcast_gm_notice(notice)
+	if action == "pause":
+		_update_pause_signal()
+		_broadcast_world_snapshot()
+	_broadcast_world_info()
+	_broadcast_gm_snapshot()
+
+
+func _apply_world_info(world_info: Dictionary) -> void:
+	latest_world_info = world_info
+	world_info_changed.emit(world_info)
+
+
+func _apply_gm(gm_snapshot: Dictionary) -> void:
+	latest_gm = gm_snapshot
+	gm_changed.emit(gm_snapshot)
+
+
+func _build_gm_snapshot() -> Dictionary:
+	return {
+		"journal": _gm.get_journal(80),
+		"gm_log": _gm.gm_log.duplicate(true),
+		"reaction": _gm.last_reaction.duplicate(true),
+		"last_result": _gm.last_result,
+		"paused": _gm.paused,
+		"possessed": _world.get_possessed_npc_id() if _world != null else "",
+	}
+
+
+func _broadcast_world_info() -> void:
+	if _world == null or _gm == null or _session_service == null:
+		return
+	var world_info: Dictionary = _world.get_snapshot()
+	world_info["paused"] = _gm.paused
+	_apply_world_info(world_info)
+	if mode != Mode.HOST:
+		return
+	var connected_peers: PackedInt32Array = multiplayer.get_peers()
+	for participant_variant: Variant in _session_service.get_snapshot().get("participants", []):
+		var participant: Dictionary = participant_variant
+		var peer_id: int = int(participant.get("peer_id", 0))
+		if peer_id != HOST_PEER_ID and connected_peers.has(peer_id):
+			rpc_id(peer_id, RPC_SYNC_WORLD_INFO, world_info)
+
+
+func _broadcast_gm_snapshot() -> void:
+	if _gm == null or _session_service == null:
+		return
+	var gm_snapshot: Dictionary = _build_gm_snapshot()
+	# Снапшот Мастера (журнал бросков и действий) применяется локально только если локальный хост — Мастер.
+	# Хост-игрок его не хранит; удалённые клиенты-не-Мастера его не получают.
+	if _role_of(HOST_PEER_ID) == SessionService.ROLE_GM:
+		_apply_gm(gm_snapshot)
+	if mode != Mode.HOST:
+		return
+	var connected_peers: PackedInt32Array = multiplayer.get_peers()
+	for participant_variant: Variant in _session_service.get_snapshot().get("participants", []):
+		var participant: Dictionary = participant_variant
+		var peer_id: int = int(participant.get("peer_id", 0))
+		if (
+			peer_id != HOST_PEER_ID and connected_peers.has(peer_id)
+			and str(participant.get("role", "")) == SessionService.ROLE_GM
+		):
+			rpc_id(peer_id, RPC_SYNC_GM, gm_snapshot)
+
+
+func _broadcast_gm_notice(text: String) -> void:
+	gm_notice.emit(text)
+	if mode != Mode.HOST or _session_service == null:
+		return
+	var connected_peers: PackedInt32Array = multiplayer.get_peers()
+	for participant_variant: Variant in _session_service.get_snapshot().get("participants", []):
+		var participant: Dictionary = participant_variant
+		var peer_id: int = int(participant.get("peer_id", 0))
+		if peer_id != HOST_PEER_ID and connected_peers.has(peer_id):
+			rpc_id(peer_id, RPC_GM_NOTICE, text)
+
+
+func _role_of(peer_id: int) -> String:
+	if _session_service == null:
+		return ""
+	for participant_variant: Variant in _session_service.get_snapshot().get("participants", []):
+		var participant: Dictionary = participant_variant
+		if int(participant.get("peer_id", 0)) == peer_id:
+			return str(participant.get("role", ""))
+	return ""
+
+
+## Пауза симуляции для EventBus: бой или пауза, поставленная Мастером.
+func _host_simulation_paused() -> bool:
+	return (_gm != null and _gm.paused) or (_encounter != null and _encounter.is_active())
+
+
+func _update_pause_signal() -> void:
+	var paused_now: bool = _host_simulation_paused()
+	if paused_now == _last_pause_emitted:
+		return
+	_last_pause_emitted = paused_now
+	EventBus.simulation_pause_changed.emit(paused_now)
 
 
 func _deliver_action_error(peer_id: int, message: String) -> void:
@@ -927,6 +1182,7 @@ func _on_server_disconnected() -> void:
 func _on_peer_disconnected(peer_id: int) -> void:
 	if mode != Mode.HOST or _session_service == null:
 		return
+	var was_gm: bool = _role_of(peer_id) == SessionService.ROLE_GM
 	if _session_service.remove_participant(peer_id):
 		if _movement_sim != null:
 			_movement_sim.remove_hero(peer_id)
@@ -935,6 +1191,12 @@ func _on_peer_disconnected(peer_id: int) -> void:
 		_server_broadcast_snapshot()
 		if roster_changed and not encounter_changed:
 			_broadcast_hero_roster()
+		# Мастер отключился: снимаем вселение и паузу, чтобы игроки не остались замороженными.
+		if was_gm and _gm != null and _gm.handle_gm_disconnected():
+			_update_pause_signal()
+			_broadcast_world_snapshot()
+			_broadcast_world_info()
+			_broadcast_gm_snapshot()
 
 
 func _on_connect_timeout(attempt_id: int) -> void:
@@ -961,9 +1223,15 @@ func _reset_connection() -> void:
 	_encounter = null
 	_encounter_outcome_emitted = false
 	_trigger_consumed = false
+	_world = null
+	_gm = null
+	_last_pause_emitted = false
+	_last_gm_npc_input_seq = 0
 	latest_world_snapshot = {}
 	latest_hero_roster = {}
 	latest_encounter = {}
+	latest_world_info = {}
+	latest_gm = {}
 	_world_snapshot_accumulator = 0.0
 	local_peer_id = 0
 	_pending_display_name = ""

@@ -44,6 +44,7 @@ func _run() -> void:
 	_test_hero_creation()
 	_test_hero_roster()
 	_test_combat_suite()
+	_test_gm_suite()
 	_test_project_settings()
 	_test_event_bus_and_app()
 	_test_session_service()
@@ -58,6 +59,14 @@ func _run() -> void:
 ## Юнит-тесты боя v0 (M1.4) вынесены в CombatSmokeTest; результаты суммируются с общим счётчиком.
 func _test_combat_suite() -> void:
 	var suite: CombatSmokeTest = CombatSmokeTest.new()
+	var result: Dictionary = suite.run_all()
+	_checks += int(result.get("checks", 0))
+	_failures += int(result.get("failures", 0))
+
+
+## Юнит-тесты GM-консоли v0 (M1.5): NPC/объекты мира, вселение, пауза, арбитраж Knave, журнал — в GmSmokeTest.
+func _test_gm_suite() -> void:
+	var suite: GmSmokeTest = GmSmokeTest.new()
 	var result: Dictionary = suite.run_all()
 	_checks += int(result.get("checks", 0))
 	_failures += int(result.get("failures", 0))
@@ -108,11 +117,13 @@ func _test_content_db() -> void:
 	_check_eq(ContentDB.count(), 1, "счётчик записей")
 	ContentDB.clear()
 	_check_eq(ContentDB.count(), 0, "clear очищает реестр")
-	_check_eq(ContentDB.reload_content(), 81, "reload_content загружает 77 предметов + 3 противника + 1 встречу (M1.4)")
-	_check_eq(ContentDB.count(), 81, "после reload_content в реестре 81 запись")
+	_check_eq(ContentDB.reload_content(), 86, "reload_content загружает 77 предметов + 3 противника + 1 встречу + 2 NPC + 3 объекта (M1.5)")
+	_check_eq(ContentDB.count(), 86, "после reload_content в реестре 86 записей")
 	_check_eq(ContentDB.get_all_items().size(), 77, "предметов 77 (74 Knave + 3 книги заклинаний)")
 	_check(ContentDB.get_all_enemies().size() == 3, "противников 3 (data/enemies)")
 	_check(ContentDB.get_all_encounters().size() == 1, "встреч 1 (data/encounters)")
+	_check(ContentDB.get_all_npcs().size() == 2, "NPC мира 2 (data/actors)")
+	_check(ContentDB.get_all_props().size() == 3, "объектов для спавна 3 (data/props)")
 	_check(ContentDB.has_item("gambeson"), "предмет gambeson доступен через ContentDB")
 	_check(ContentDB.has_enemy("goblin_chief"), "противник goblin_chief доступен через ContentDB")
 	_check(ContentDB.get_encounter("goblin_patrol") != null, "встреча goblin_patrol доступна через ContentDB")
@@ -265,7 +276,7 @@ func _test_knave_dice() -> void:
 
 func _test_knave_content() -> void:
 	_check_eq(ContentDB.get_all_items().size(), 77, "в ContentDB 77 предметов (74 Knave + 3 книги заклинаний M1.4)")
-	_check_eq(ContentDB.count(), 81, "в ContentDB 81 запись (77 предметов + 3 противника + 1 встреча)")
+	_check_eq(ContentDB.count(), 86, "в ContentDB 86 записей (77 предметов + 3 противника + 1 встреча + 2 NPC + 3 объекта)")
 	for item_id: String in StartingGearTables.all_item_ids():
 		_check(ContentDB.has_item(item_id), "предмет из таблиц Knave загружен: %s" % item_id)
 	_check_eq(StartingGearTables.WEAPON_IDS.size(), 6, "шесть категорий стартового оружия")
@@ -1048,6 +1059,17 @@ func _test_net_session_local() -> void:
 		_check(((hero_view["inventory"] as Dictionary)["held_uids"] as Array).has(net_weapon_uid), "оружие снова взято в руки через NetSession")
 		_check_eq(int(hero_view["hands_used"]), 2, "двуручное оружие снова занимает обе руки")
 
+		# M1.5: стартовые NPC и объекты мира в надёжном снапшоте и в снапшоте движения; команды Мастера игроку недоступны.
+		_check((NetSession.latest_world_info.get("npcs", {}) as Dictionary).size() == 2, "world_info содержит 2 стартовых NPC")
+		_check(NetSession.latest_world_info.has("paused"), "world_info содержит признак паузы")
+		_check_eq((NetSession.latest_world_info.get("props", {}) as Dictionary).size(), 0, "на старте заспавненных объектов нет")
+		errors_before = _net_error_events
+		NetSession.gm_command("pause", {"paused": true})
+		_check(_net_error_events > errors_before, "команда Мастера от игрока отклонена")
+		_check_eq(_net_last_error, "Команды Мастера доступны только Мастеру", "текст ошибки: команды только Мастеру")
+		_check(not NetSession.is_paused_by_gm(), "пауза Мастера не включается игроком")
+		_check(NetSession.latest_gm.is_empty(), "снапшот Мастера не приходит игроку")
+
 		# M1.2: хост-игрок шлёт ввод напрямую в серверную симуляцию; снапшоты приходят сигналом.
 		_net_world_events = 0
 		_net_last_world = {}
@@ -1081,6 +1103,8 @@ func _test_net_session_local() -> void:
 		_check(NetSession.snapshot.is_empty(), "снапшот очищен")
 		_check(NetSession.latest_world_snapshot.is_empty(), "снапшот мира очищен")
 		_check(NetSession.latest_hero_roster.is_empty(), "снапшот партии героев очищен")
+		_check(NetSession.latest_world_info.is_empty(), "надёжный снапшот мира очищен после выхода")
+		_check(NetSession.latest_gm.is_empty(), "снапшот Мастера очищен после выхода")
 		_check_eq(_net_ended_events, 1, "session_ended отправлен один раз")
 		_check_eq(str(_net_last_ended.get("reason", "")), "тест завершён", "причина session_ended")
 		_check_eq(App.role, GameRole.Kind.PLAYER, "после выхода роль сброшена в игрока")

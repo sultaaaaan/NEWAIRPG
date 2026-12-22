@@ -1,0 +1,13 @@
+[gd_resource type="Resource" script_class="PropData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/world/prop_data.gd" id="1_prop"]
+
+[resource]
+script = ExtResource("1_prop")
+id = "crate"
+display_name = "Ящик"
+description = "Деревянный ящик. Занимает клетку и непроходим в бою."
+shape = "box"
+size = Vector3(0.9, 0.9, 0.9)
+color = Color(0.48, 0.32, 0.19, 1)
+blocking = true

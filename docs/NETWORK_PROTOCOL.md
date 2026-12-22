@@ -1,8 +1,8 @@
-# NETWORK_PROTOCOL — сессия, роли, движение, герои и бой (M1.1–M1.4)
+# NETWORK_PROTOCOL — сессия, роли, движение, герои, бой и GM-консоль (M1.1–M1.5)
 
-> Статус: реализовано и проверено (M1.1 — лобби/роли, M1.2 — сетевое движение, M1.3 — герои/инвентарь, M1.4 — бой v0). Транспорт — ENet, сервер авторитетен.
-> Код: `src/net/session_service.gd` (доменная логика лобби), `src/net/net_session.gd` (autoload `/root/NetSession`: транспорт, RPC, серверная симуляция движения, команды героев и боя), `src/world/movement_simulation.gd`, `src/actors/hero_motion.gd`, `src/actors/local_hero_predictor.gd`, `src/rules/hero_roster.gd`, `src/rules/knave_hero_factory.gd`, `src/rules/knave_dice.gd`, `src/combat/encounter.gd`, `src/combat/combatant.gd`, `src/combat/combat_grid.gd`, `src/combat/arena_layout.gd`.
-> UI: `scenes/main_menu.tscn`, `scenes/lobby.tscn`, `scenes/world.tscn` + `src/ui/hero/hero_panel.gd`, `src/ui/combat/combat_panel.gd`.
+> Статус: реализовано и проверено (M1.1 — лобби/роли, M1.2 — сетевое движение, M1.3 — герои/инвентарь, M1.4 — бой v0, M1.5 — GM-консоль v0 и арбитраж Мастера). Транспорт — ENet, сервер авторитетен.
+> Код: `src/net/session_service.gd` (доменная логика лобби), `src/net/net_session.gd` (autoload `/root/NetSession`: транспорт, RPC, серверная симуляция движения, команды героев и боя, команды Мастера), `src/world/movement_simulation.gd`, `src/actors/hero_motion.gd`, `src/actors/local_hero_predictor.gd`, `src/rules/hero_roster.gd`, `src/rules/knave_hero_factory.gd`, `src/rules/knave_dice.gd`, `src/combat/encounter.gd`, `src/combat/combatant.gd`, `src/combat/combat_grid.gd`, `src/combat/arena_layout.gd`, `src/gm/gm_service.gd`, `src/world/world_entity_registry.gd`.
+> UI: `scenes/main_menu.tscn`, `scenes/lobby.tscn`, `scenes/world.tscn` + `src/ui/hero/hero_panel.gd`, `src/ui/combat/combat_panel.gd`, `src/ui/gm/gm_console.gd`.
 
 ## 1. Модель
 
@@ -191,6 +191,9 @@ ENet создаётся с 4 каналами (`ENET_CHANNELS = 4`): канал 
 - `world_state_changed(world_snapshot: Dictionary)` — снапшот движения (≈20 Гц); на хосте испускается локально после шага симуляции, у клиентов — после `_rpc_world_snapshot`.
 - `hero_roster_changed(hero_roster: Dictionary)` — снапшот партии (черновики/герои); на хосте испускается локально после изменения/старта, у клиентов — после `_rpc_sync_hero_roster`; последний снапшот хранится в `latest_hero_roster`.
 - `encounter_changed(encounter_snapshot: Dictionary)` — снапшот боя (M1.4, см. §11); на хосте испускается локально после каждого изменения боя, у клиентов — после `_rpc_sync_encounter`; последний снапшот хранится в `latest_encounter` (пустой словарь, пока боёв не было; `status`: `idle`/`active`/`ended`).
+- `world_info_changed(world_info: Dictionary)` — надёжный снапшот мира (M1.5, см. §12): NPC, объекты, пауза Мастера, вселение, порядок сущностей; последний хранится в `latest_world_info`.
+- `gm_changed(gm_snapshot: Dictionary)` — снапшот для Мастера (журнал `KnaveDice`, журнал действий Мастера, реакция NPC, итог арбитража); приходит только роли gm; последний хранится в `latest_gm` (у игроков и наблюдателей он пуст).
+- `gm_notice(text: String)` — сообщение/уведомление Мастера всем участникам (баннер в HUD): «Мастер: …».
 
 Таймаут подключения — 6 секунд (ожидание `connected_to_server` и первого снапшота). При отказе/таймауте `NetSession` сбрасывает peer, очищает симуляцию/снапшоты движения и возвращает локальную роль в `player`.
 
@@ -202,24 +205,27 @@ ENet создаётся с 4 каналами (`ENET_CHANNELS = 4`): канал 
 - **GM/наблюдатель:** собственного героя и предсказания нет; все герои — удалённые; камера свободна (WASD / СКМ + мышь, колесо — зум). Панель `C` показывает сводку партии: черновики и готовые листы героев.
 - **Игрок (M1.3):** панель `C` слева ведёт через создание героя к листу героя и инвентарю; действия отправляются через `NetSession` и подтверждаются снапшотом ростера.
 - **Бой (M1.4):** при старте встречи слева скрывается `HeroPanel`, справа появляется `CombatPanel`: раунд/инициатива/таймер, карточки противников (HP, ЗЩ, клетка, состояния, оружие) и героев, кнопки действий локального героя («Атака», «Сбить с ног», «Обезоружить», «Толкнуть», кнопка заклинания из книги в руках, «Второе перемещение», «Завершить ход») и журнал боя. В мире появляются красные фигурки противников; клик по подсвеченной (достижимой) клетке — перемещение (`WorldScene.request_move_click`). В свой ход игрок может открыть `C` панель героя и поменять экипировку (например, убрать оружие и взять книгу в обе руки) до совершения действия. После боя панель показывает итог и журнал; свободное движение и камера возвращаются.
+- **GM-консоль (M1.5):** только у роли gm; клавиша `G` скрывает/показывает `GmConsole` (слева). Вкладки «Мир» (список героев, противников в бою, NPC и объектов; инспектор; «Вселиться в NPC»/«Освободить NPC»; «Удалить сущность»; спавн объекта и NPC в клетке в центре камеры), «Арбитр» (журнал бросков; преимущество/помеха A/B; проверка/спасбросок; трюк Мастера; мораль; реакция 2d6; строка итога), «Симуляция» (пауза, статус вселения, «Освободить NPC», сообщение игрокам, журнал действий). У всех участников в мире видны фигурки NPC (капсулы цвета архетипа; вселенный помечается «· Мастер») и заспавненные объекты; при паузе Мастера показывается метка «⏸ Пауза (Мастер)», сообщения и уведомления Мастера — баннером `GmNoticeLabel` (8 с). Пока Мастер ведёт вселённого NPC, его камера следует за NPC, а `WASD` управляет NPC; после освобождения возвращается свободная камера.
 
-## 9. Ограничения M1.2–M1.4
+## 9. Ограничения M1.2–M1.5
 
 - Нет коллизий с объектами и между героями; декор арены не блокирует движение.
 - Нет dedicated-сцены и подключения к серверу без UI-хоста; listen-сервер уже использует тот же `NetSession`/`SessionService`, так что dedicated добавляется обвязкой.
 - Нет позднего подключения и реконнекта в активную сессию.
 - Нет чата, голоса, аутентификации, шифрования; защита от читов ограничена серверной валидацией ролей/запросов и тем, что скорость/ускорение/границы движения считает только сервер.
-- GM-консоль и её сетевые команды — M1.5; пока Мастер только наблюдает за миром в свободной камере, видит партию в панели `C` и бой на панели справа. Принудительно начать встречу может только хост (`start_encounter`).
 - M1.3: нет файлового сохранения, выброса предметов из готового инвентаря, торговли.
-- M1.4 (бой v0): нет лечения/отдыха, нового героя после гибели, трупов/лута/последствий в мире, реакций 2d6, идеального оружия, произвольных трюков и ручных модификаторов Мастера; журнал бросков боя приходит в составе снапшота боя (`rolls`), отдельного RPC запроса журнала пока нет. Звука и анимаций боя нет.
+- M1.4 (бой v0): нет лечения/отдыха, нового героя после гибели, трупов/лута/последствий в мире, идеального оружия; журнал бросков боя приходит в составе снапшота боя (`rolls`, только последние 80 записей), отдельного RPC запроса журнала нет. Звука и анимаций боя нет.
+- M1.5 (GM-консоль v0): нет изменения HP/характеристик, добавления/удаления участников боя, выдачи предметов, форсирования хода/инициативы, ручных модификаторов к броскам, произвольных эффектов трюков сверх состояний prone/disarm/asleep; A-Life-поведение NPC (расписания, smart objects, L0/L1/L2) — M1.6; коллизий с объектами вне боя нет; принудительно начать встречу по-прежнему может только хост (`start_encounter`).
 
 ## 10. Проверка
 
 ```powershell
-# 1. Юнит- и локальные smoke-тесты (1608 проверок: SessionService, NetSession, MovementSimulation,
+# 1. Юнит- и локальные smoke-тесты (1967 проверок: SessionService, NetSession, MovementSimulation,
 #    reconcile_prediction, камера, 8-way ввод, KnaveRules, KnaveDice, предметы, HeroInventory,
 #    создание героя, HeroRoster, геройские команды NetSession, бой v0: сетка/контент, Encounter,
-#    атака/крит/качество, трюки, заклинания, мораль, ИИ, таймер, триггер встречи через NetSession):
+#    атака/крит/качество, трюки, заклинания, мораль, ИИ, таймер, триггер встречи через NetSession;
+#    GM-консоль v0: NPC/объекты мира, вселение и ручное ведение, спавн/удаление, арбитраж Мастера,
+#    проверки/трюк/мораль/реакция, журналы, отключение Мастера):
 .\tools\run_smoke_tests.ps1
 
 # 2. Реальный ENet-тест в нескольких процессах: хост-Мастер + 4 игрока + отклонённый 5-й:
@@ -233,6 +239,9 @@ ENet создаётся с 4 каналами (`ENET_CHANNELS = 4`): канал 
 
 # 5. E2E M1.4: бой v0 через UI-панели CombatPanel/HeroPanel + реальный ENet (хост-мечник с книгой «Сон» + клиент-лучник):
 .\tools\run_combat_integration.ps1 -Port 24697
+
+# 6. E2E M1.5: GM-консоль v0 в трёх процессах (хост-игрок + игрок 2 + Мастер-клиент):
+.\tools\run_gm_integration.ps1 -Port 24710
 ```
 
 - `run_net_integration.ps1` запускает `tests/net_driver.tscn` отдельными headless-процессами и проверяет: все 4 игрока вошли и отметили готовность, хост стартовал сессию, у всех одинаковые `world_id`/`world_seed` и 4 игрока, лишний клиент получил `session_ended(was_error=true)`, все процессы завершились с кодом 0.
@@ -322,5 +331,99 @@ ENet создаётся с 4 каналами (`ENET_CHANNELS = 4`): канал 
 - `data/enemies/*.tres` (`EnemyData`): `goblin`, `goblin_archer`, `goblin_chief`. Поля: `id`, `display_name`, `description`, `hd`, `hp`, `armor_class`, `armor_quality`, `attack_bonus`, `damage_sides`, `attack_mode`, `range_cells`, `speed_cells`, `morale`, `is_leader`, `weapon_name`, `weapon_quality`, `tags`.
 - `data/encounters/goblin_patrol.tres` (`EncounterData`): `id`, `display_name`, `description`, `enemies` (ссылки на `EnemyData`), `enemy_cells`, `trigger_cell`, `trigger_radius`, `find_spellbooks`, `one_shot`.
 - `data/items/spellbook_{sleep,ward,haste}.tres`: `ItemData.Kind.SPELLBOOK` (7), `slots = 1`, `hands = 2`, `max_quality = 0`, `price_copper = 300`, `spell_id` (`sleep`/`ward`/`haste`). В `ItemData` также добавлены `range_cells` (праща 8, лук 16, арбалет 20; ближнее оружие 1) и `spell_id`.
-- `ContentDB.reload_content()` теперь возвращает 81 запись: 77 предметов (`data/items`), 3 противника (`data/enemies`), 1 встреча (`data/encounters`). Доступ: `has_enemy`/`get_enemy`/`get_all_enemies`, `has_encounter`/`get_encounter`/`get_all_encounters`/`get_default_encounter`.
-- Генераторы контента: `tools/generate_knave_items.py` (предметы и книги), `tools/generate_combat_content.py` (противники и встречи).
+- `ContentDB.reload_content()` теперь возвращает 86 записей: 77 предметов (`data/items`), 3 противника (`data/enemies`), 1 встреча (`data/encounters`), 2 архетипа NPC (`data/actors`, M1.5), 3 объекта (`data/props`, M1.5). Доступ: `has_enemy`/`get_enemy`/`get_all_enemies`, `has_encounter`/`get_encounter`/`get_all_encounters`/`get_default_encounter`, `has_npc`/`get_npc`/`get_all_npcs`, `has_prop`/`get_prop`/`get_all_props`.
+- Генераторы контента: `tools/generate_knave_items.py` (предметы и книги), `tools/generate_combat_content.py` (противники и встречи), `tools/generate_world_content.py` (NPC и объекты).
+
+## 12. GM-консоль v0 и арбитраж Мастера (M1.5)
+
+### 12.1. Модель
+
+- **Мастер не обязателен.** Мир, бой и NPC работают без подключённого Мастера; команды Мастера принимаются только от участника с ролью `gm` (проверка по `get_remote_sender_id()`; иначе ошибка «Команды Мастера доступны только Мастеру»). Мастером может быть как хост, так и клиент.
+- **Сущности мира.** При старте сессии сервер создаёт `WorldEntityRegistry` (`configure()` — по одному стартовому NPC на архетип из `data/actors`) и `GmService`. Реестр каждый физический тик двигает NPC: патрульные идут по маршруту (туда-обратно), стоящие стоят; вселённый NPC идёт по ручному вводу Мастера (работает и на паузе, и в бою). В бою и на паузе патруль стоит. Спавн/удаление NPC и объектов, вселение и пауза меняют надёжный снапшот мира; позиции NPC стримятся в 20-Гц снапшоте движения.
+- **Пауза Мастера.** На паузе сервер не шагает `MovementSimulation` и обнуляет ввод героев (как в бою), не тикает таймер боя и не двигает патруль NPC; `LocalHeroPredictor` у игроков ставится на паузу и после снятия синхронизируется по первому снапшоту движения. `EventBus.simulation_pause_changed` испускается при изменении комбинированного состояния «бой или пауза Мастера».
+- **Объекты в бою.** Клетки блокирующих объектов (`blocking = true`) передаются в `Encounter.start(..., extra_blocked)` и непроходимы в бою (включая расстановку участников и `blocked_cells` снапшота).
+- **Арбитраж.** `Encounter` получил крючки `gm_grant_arbiter`, `gm_clear_arbiter`, `gm_force_morale`, `gm_stunt`, `gm_add_log`; `GmService` выполняет проверки/реакцию через `KnaveDice` сессии. Правила — `RULES_KNAVE.md` §14, решения — `adr/0004-gm-console-v0.md`.
+- **Отключение Мастера.** Если Мастер-клиент отключается, сервер снимает вселение и паузу, рассылает снапшоты мира/боя/ростера (игроки не остаются замороженными).
+
+### 12.2. RPC и публичные методы
+
+| Направление | Метод | Режим | Канал | Payload |
+|---|---|---|---|---|
+| Клиент → сервер | `_rpc_gm_command(action: String, payload: Dictionary)` | `reliable`, `any_peer` | 0 | команда Мастера; роль отправителя проверяется |
+| Клиент → сервер | `_rpc_gm_npc_input(input_seq: int, direction: Vector2)` | `unreliable_ordered`, `any_peer` | 1 | ручной ввод вселённого NPC (мировое направление XZ) |
+| Сервер → клиенты | `_rpc_sync_world_info(world_info: Dictionary)` | `reliable`, `authority` | 0 | надёжный снапшот мира (всем) |
+| Сервер → Мастер | `_rpc_sync_gm(gm_snapshot: Dictionary)` | `reliable`, `authority` | 0 | журнал бросков/действий, реакция, итог (только роли `gm`) |
+| Сервер → клиенты | `_rpc_gm_notice(text: String)` | `reliable`, `authority` | 0 | баннер «Мастер: …» всем |
+
+`schema` команд (`action`, `payload`): `pause {paused: bool}`, `message {text: String}`, `possess {npc_id: String}` (принимается id `npc:N` или id архетипа), `release {}`, `spawn_prop {prop_id: String, cell: Vector2i}`, `spawn_npc {archetype_id: String, cell: Vector2i}`, `remove_entity {id: String}`, `arbiter_advantage {target: String, kind: "advantage"|"disadvantage", mode: "A"|"B"}`, `arbiter_clear {target: String}`, `arbiter_check {target: String, ability: String, dc: int, mode: String}`, `arbiter_stunt {target: String, ability: String, dc: int, state: String, label: String}`, `arbiter_morale {target: String}`, `arbiter_reaction {}`.
+
+Публичные методы `NetSession`: `gm_command(action, payload = {})`, `send_gm_npc_input(input_seq, direction)`, `get_possessed_npc_id() -> String`, `is_paused_by_gm() -> bool`. Ошибки валидации доставляются сигналом `error_occurred`: «Команды Мастера доступны только Мастеру», «Арбитраж доступен только во время активного боя», «Участник не найден: …», «Режим B (атака + трюк) доступен только героям», «Проверка морали доступна только противникам», «Сложность проверки должна быть от 5 до 25», «Сложность должна быть от 1 до 40», «Неизвестная характеристика: …», «Неизвестное состояние: …», «Объект не найден в контенте: …», «NPC не найден: …», «Клетка (x, y) за пределами арены», «Мастер ни в кого не вселён», «Пустое сообщение», «Неизвестная команда Мастера: …» и др.
+
+### 12.3. Снапшоты
+
+**20-Гц снапшот движения (`latest_world_snapshot`, unreliable, канал 2)** дополнен секцией NPC:
+
+```gdscript
+{
+    "tick": 120,
+    "heroes": { 1: { "p": Vector3, "v": Vector3, "yaw": float, "ack": 42 }, ... },
+    "npcs": { "npc:1": { "p": Vector3, "v": Vector3, "yaw": float }, "npc:2": { ... }, ... },
+}
+```
+
+**Надёжный снапшот мира (`latest_world_info`, reliable):**
+
+```gdscript
+{
+    "paused": false,                    # пауза Мастера
+    "possessed": "npc:1",               # id вселённого NPC; "" — никто не вселён
+    "order": ["npc:1", "npc:2", "prop:1", ...],
+    "npcs": {
+        "npc:1": {
+            "id": "npc:1", "kind": "npc", "archetype_id": "npc_guard", "name": "Стражник перекрёстка",
+            "description": "…", "hd": 1, "hp": 5, "max_hp": 5, "armor_class": 13, "attack_bonus": 1,
+            "damage_sides": 6, "morale": 8, "move_speed": 2.4, "color": Color(...),
+            "cell": Vector2i(-5, -1),           # клетка на момент последнего надёжного снапшота (для инспектора/спавна)
+            "patrol": [Vector2i(-5, -3), Vector2i(-5, 3)],
+            "possessed": true, "spawned_by_gm": false,
+        },
+        ...
+    },
+    "props": {
+        "prop:1": {
+            "id": "prop:1", "kind": "prop", "prop_id": "crate", "name": "Ящик", "description": "…",
+            "shape": "box" | "cylinder", "size": Vector3, "color": Color(...), "blocking": true,
+            "position": Vector3, "yaw": 0.0, "cell": Vector2i(1, 1), "spawned_by_gm": true,
+        },
+        ...
+    },
+}
+```
+
+**Снапшот для Мастера (`latest_gm`, только роль `gm`):**
+
+```gdscript
+{
+    "journal": [ ...последние 80 записей KnaveDice.get_log() (создание героев, инициатива, атаки, урон, спасброски, gm_check, gm_stunt_save, мораль, reaction)... ],
+    "gm_log": [ { "seq": 1, "text": "Мастер вселился в NPC «Стражник перекрёстка» (npc:1)." }, ... ],   # последние 80 действий
+    "reaction": { "total": 9, "label": "разговорчиво", "dice": [4, 5], "roll_id": 31, "text": "2d6 [4, 5] = 9 — разговорчиво." },
+    "last_result": "Мастер: проверка STR — Хранитель: d20 [14] +3 = 17 > 15 (успех).",
+    "paused": false,
+    "possessed": "npc:1",
+}
+```
+
+**Снапшот боя (M1.4, §11)** дополнен: у каждого участника поле `arbiter: {"mode": ""|"advantage"|"disadvantage", "combo": bool, "free_stunt": bool}`; в `rolls` могут появляться `gm_check`, `gm_stunt_save`, `reaction`-независимые записи; в `log` — записи `kind = "arbiter"` (выдача/снятие преимущества, трюк Мастера, проверка в бою). Журнал боя хранит последние 80 бросков и 80 записей лога — ранние записи вытесняются; полный журнал сессии хранится в `KnaveDice` и доступен Мастеру в `latest_gm.journal`.
+
+### 12.4. Содержимое M1.5
+
+- `data/actors/npc_guard.tres`, `npc_merchant.tres` (`NpcData`): `id`, `display_name`, `description`, `hd`, `hp`, `armor_class`, `attack_bonus`, `damage_sides`, `morale`, `move_speed`, `color`, `spawn_cell`, `patrol_cells`, `tags`.
+- `data/props/{crate,barrel,pillar}.tres` (`PropData`): `id`, `display_name`, `description`, `shape` (`box`/`cylinder`), `size`, `color`, `blocking`.
+- Генератор: `tools/generate_world_content.py`.
+- Ввод: новое действие `toggle_gm_console` (клавиша `G`) в `project.godot`.
+
+### 12.5. Проверка M1.5
+
+- Юнит-тесты `tests/gm_smoke_test.gd` (подключаются из `tests/smoke_test.gd`): контент NPC/объектов; `WorldEntityRegistry` (стартовые NPC и патруль туда-обратно, пауза ИИ, вселение/переключение/освобождение, ручное ведение и упор в границы, спавн/удаление, блокирующие клетки, снапшоты); `Encounter` (доп. препятствия, преимущество A/помеха с приоритетом над авто-источниками, режим B «атака + трюк», расход и сброс эффектов, преимущество противника в фазе противников, трюк Мастера с состояниями, мораль по требованию, `gm_add_log`); `GmService` (пауза, сообщения, вселение/освобождение, спавн/удаление, реакция 2d6 по таблице, проверки героев вне боя и участников в бою, ошибки валидации, журналы, отключение Мастера).
+- В `tests/smoke_test.gd` (сессия хоста-игрока): `latest_world_info` содержит стартовых NPC и признак паузы, в снапшоте движения есть `npcs`; `gm_command` от игрока отклоняется; снапшот Мастера игроку не приходит; после выхода снапшоты очищаются.
+- `run_gm_integration.ps1` запускает `tests/gm_sync_driver.gd` в трёх процессах: хост-игрок (тяжёлое оружие), игрок 2 (лук) и Мастер-клиент (роль gm). Мастер через UI консоли: вселяется в стражника кнопкой списка и «Вселиться в NPC», ведёт его `D` (`move_right`), освобождает; спавнит ящик и торговца, удаляет ящик, проверяет инспектор; включает/снимает паузу чекбоксом (герой-хост на паузе не двигается и не предсказывается, после — снова ходит; патруль NPC замирает); шлёт сообщение игрокам (баннер у всех). Затем хост запускает `goblin_patrol`, а Мастер через вкладку «Арбитр»: выдаёт преимущество (A) вожаку, назначает трюк «Сбить с ног» гоблину (спасбросок STR, DC 15, состояние prone), бросает проверку STR герою-хосту (DC 15), реакцию 2d6 и проверку морали лучнику. Проверяется `GM_SYNC_OK=true` у всех трёх процессов: пауза/вселение/ручное ведение/спавн/удаление/сообщение/баннеры, `gm_check`/`gm_stunt_save`/мораль от Мастера и атака вожака с преимуществом в журнале боя, `latest_gm` пуст у игроков, бой завершён; SHA-256 отпечаток нормализованного снапшота боя совпадает у хоста, игрока 2 и Мастера; после выхода — возврат в меню и `mode=0`. (Игрокам на время теста выдаётся 40 HP, чтобы случайные криты не обрывали сценарий.)

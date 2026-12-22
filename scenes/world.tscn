@@ -18,6 +18,12 @@ unique_name_in_owner = true
 [node name="Enemies" type="Node3D" parent="."]
 unique_name_in_owner = true
 
+[node name="Npcs" type="Node3D" parent="."]
+unique_name_in_owner = true
+
+[node name="SpawnedProps" type="Node3D" parent="."]
+unique_name_in_owner = true
+
 [node name="HUD" type="CanvasLayer" parent="."]
 unique_name_in_owner = true
 
@@ -51,7 +57,7 @@ theme_override_colors/font_color = Color(0.93, 0.95, 0.98, 1)
 theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 1)
 theme_override_constants/outline_size = 8
 theme_override_font_sizes/font_size = 18
-text = "M1.4 · Мир: crossroads · seed 0"
+text = "M1.5 · Мир: crossroads · seed 0"
 vertical_alignment = 1
 
 [node name="TopSpacer" type="Control" parent="HUD/Margin/Layout/TopBar"]
@@ -101,4 +107,40 @@ theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 1)
 theme_override_constants/outline_size = 7
 theme_override_font_sizes/font_size = 15
 text = "WASD — движение · Tab — Follow / Free · колесо — зум · C — панель героя"
+autowrap_mode = 3
+
+[node name="PauseLabel" type="Label" parent="HUD"]
+unique_name_in_owner = true
+visible = false
+anchor_left = 0.5
+anchor_right = 0.5
+offset_left = -260.0
+offset_top = 8.0
+offset_right = 260.0
+offset_bottom = 40.0
+mouse_filter = 2
+theme_override_colors/font_color = Color(0.98, 0.8, 0.36, 1)
+theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 1)
+theme_override_constants/outline_size = 9
+theme_override_font_sizes/font_size = 20
+text = "⏸ Пауза (Мастер)"
+horizontal_alignment = 1
+vertical_alignment = 1
+
+[node name="GmNoticeLabel" type="Label" parent="HUD"]
+unique_name_in_owner = true
+visible = false
+anchor_left = 0.5
+anchor_right = 0.5
+offset_left = -420.0
+offset_top = 46.0
+offset_right = 420.0
+offset_bottom = 112.0
+mouse_filter = 2
+theme_override_colors/font_color = Color(0.99, 0.88, 0.58, 1)
+theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 1)
+theme_override_constants/outline_size = 9
+theme_override_font_sizes/font_size = 18
+text = ""
+horizontal_alignment = 1
 autowrap_mode = 3

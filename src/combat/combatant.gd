@@ -65,6 +65,14 @@ var weapon_max_quality: int = 0
 ## uid книг заклинаний, использованных за эту встречу (раз в день).
 var spell_used_uids: Array[int] = []
 
+## --- Арбитраж Мастера (M1.5) ---
+## Принудительный режим следующего броска d20 (атака/трюк): "" | "advantage" | "disadvantage".
+var arbiter_mode: String = ""
+## Преимущество по режиму B: атака в этом ходу не тратит действие, если после неё разрешён трюк.
+var arbiter_combo: bool = false
+## После атаки по режиму B: в этом ходу доступен только трюк (он и тратит действие).
+var arbiter_free_stunt: bool = false
+
 
 func is_hero() -> bool:
 	return kind == KIND_HERO

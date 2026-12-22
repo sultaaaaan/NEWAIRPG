@@ -1,0 +1,13 @@
+[gd_resource type="Resource" script_class="PropData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/world/prop_data.gd" id="1_prop"]
+
+[resource]
+script = ExtResource("1_prop")
+id = "pillar"
+display_name = "Колонна"
+description = "Каменная колонна. Занимает клетку и непроходима в бою."
+shape = "box"
+size = Vector3(0.95, 2.4, 0.95)
+color = Color(0.34, 0.37, 0.42, 1)
+blocking = true

@@ -58,6 +58,26 @@ func setup_enemy(enemy_id: String, enemy_name: String, is_leader: bool = false) 
 	_name_label.modulate = Color(1.0, 0.82, 0.76, 1.0)
 
 
+## Настроить узел как актора мира (NPC Мастера, M1.5): свой цвет и имя, без привязки к игроку.
+func setup_world_actor(actor_id: String, actor_name: String, actor_color: Color) -> void:
+	peer_id = 0
+	player_slot = 0
+	display_name = actor_name
+	if _body_material == null:
+		return
+	_body_material.albedo_color = actor_color
+	_name_label.text = actor_name
+	_name_label.modulate = actor_color.lightened(0.35)
+
+
+## Обновить подпись/цвет актора мира (например, пометить вселение Мастера).
+func update_world_actor_view(label_text: String, actor_color: Color, possessed: bool) -> void:
+	if _name_label != null:
+		_name_label.text = label_text if not possessed else "%s · Мастер" % label_text
+	if _body_material != null:
+		_body_material.albedo_color = actor_color.lightened(0.25) if possessed else actor_color
+
+
 ## Обновить подпись и вид противника по боевому снапшоту (HP, сознание, бегство).
 func update_enemy_view(label_text: String, downed: bool, hidden: bool) -> void:
 	visible = not hidden

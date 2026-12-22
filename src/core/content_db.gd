@@ -11,6 +11,8 @@ signal entry_registered(id: StringName)
 const ITEMS_DIR: String = "res://data/items"
 const ENEMIES_DIR: String = "res://data/enemies"
 const ENCOUNTERS_DIR: String = "res://data/encounters"
+const ACTORS_DIR: String = "res://data/actors"
+const PROPS_DIR: String = "res://data/props"
 
 var _entries: Dictionary = {}
 
@@ -26,6 +28,8 @@ func reload_content() -> int:
 	loaded += _load_resources_from_dir(ITEMS_DIR, "item")
 	loaded += _load_resources_from_dir(ENEMIES_DIR, "enemy")
 	loaded += _load_resources_from_dir(ENCOUNTERS_DIR, "encounter")
+	loaded += _load_resources_from_dir(ACTORS_DIR, "npc")
+	loaded += _load_resources_from_dir(PROPS_DIR, "prop")
 	return loaded
 
 
@@ -154,6 +158,58 @@ func get_default_encounter() -> EncounterData:
 	return encounters[0]
 
 
+## --- M1.5: NPC мира (data/actors) и объекты для спавна (data/props) ---
+
+func has_npc(npc_id: String) -> bool:
+	return not npc_id.is_empty() and _entries.get(StringName(npc_id)) is NpcData
+
+
+func get_npc(npc_id: String) -> NpcData:
+	if npc_id.is_empty():
+		return null
+	var value: Variant = _entries.get(StringName(npc_id))
+	if value is NpcData:
+		return value as NpcData
+	return null
+
+
+func get_all_npcs() -> Array[NpcData]:
+	var npcs: Array[NpcData] = []
+	for value_variant: Variant in _entries.values():
+		if value_variant is NpcData:
+			npcs.append(value_variant as NpcData)
+	npcs.sort_custom(
+		func(left: NpcData, right: NpcData) -> bool:
+			return left.id < right.id
+	)
+	return npcs
+
+
+func has_prop(prop_id: String) -> bool:
+	return not prop_id.is_empty() and _entries.get(StringName(prop_id)) is PropData
+
+
+func get_prop(prop_id: String) -> PropData:
+	if prop_id.is_empty():
+		return null
+	var value: Variant = _entries.get(StringName(prop_id))
+	if value is PropData:
+		return value as PropData
+	return null
+
+
+func get_all_props() -> Array[PropData]:
+	var props: Array[PropData] = []
+	for value_variant: Variant in _entries.values():
+		if value_variant is PropData:
+			props.append(value_variant as PropData)
+	props.sort_custom(
+		func(left: PropData, right: PropData) -> bool:
+			return left.id < right.id
+	)
+	return props
+
+
 func _load_resources_from_dir(dir_path: String, kind: String) -> int:
 	var loaded: int = 0
 	var dir: DirAccess = DirAccess.open(dir_path)
@@ -208,6 +264,26 @@ func _register_typed_resource(resource: Resource, resource_path: String, kind: S
 					return false
 			else:
 				push_warning("ContentDB: ресурс %s не является EncounterData" % resource_path)
+				return false
+		"npc":
+			if resource is NpcData:
+				entry_id = (resource as NpcData).id
+				expected_label = "NPC"
+				if entry_id.is_empty():
+					push_error("ContentDB: у NPC %s пустой id" % resource_path)
+					return false
+			else:
+				push_warning("ContentDB: ресурс %s не является NpcData" % resource_path)
+				return false
+		"prop":
+			if resource is PropData:
+				entry_id = (resource as PropData).id
+				expected_label = "объекта"
+				if entry_id.is_empty():
+					push_error("ContentDB: у объекта %s пустой id" % resource_path)
+					return false
+			else:
+				push_warning("ContentDB: ресурс %s не является PropData" % resource_path)
 				return false
 		_:
 			push_error("ContentDB: неизвестный вид контента '%s'" % kind)

@@ -7,6 +7,8 @@ extends Node3D
 ## M1.3: панель HeroPanel показывает создание героя/лист героя/партию (клавиша C).
 ## M1.4: бой v0 — отмеченная зона триггера, фигурки противников, панель CombatPanel (справа),
 ## клик по подсвеченной клетке — перемещение; на время боя свободное движение и предсказание на паузе.
+## M1.5: GM-консоль — фигурки NPC (патруль/вселение Мастера), заспавненные объекты, пауза симуляции
+## (индикатор + пауза предсказания), баннер сообщений Мастера, ручное ведение вселённого NPC с камерой-слежением.
 
 const WORLD_HALF_CELLS: int = ArenaLayout.HALF_EXTENT
 const GROUND_LEVEL: float = 0.0
@@ -23,24 +25,36 @@ const COLOR_NOTICE_ERROR: Color = Color(0.96, 0.57, 0.5, 1.0)
 @onready var _camera_rig: CameraRig = %CameraRig
 @onready var _heroes_root: Node3D = %Heroes
 @onready var _enemies_root: Node3D = %Enemies
+@onready var _npcs_root: Node3D = %Npcs
+@onready var _spawned_props_root: Node3D = %SpawnedProps
 @onready var _hud: CanvasLayer = %HUD
 @onready var _session_label: Label = %SessionLabel
 @onready var _role_label: Label = %RoleLabel
 @onready var _notice_label: Label = %NoticeLabel
 @onready var _help_label: Label = %HelpLabel
 @onready var _leave_button: Button = %LeaveButton
+@onready var _pause_label: Label = %PauseLabel
+@onready var _gm_notice_label: Label = %GmNoticeLabel
 
 var _heroes: Dictionary = {}  # int peer_id -> HeroPlaceholder
 var _remote_targets: Dictionary = {}  # int peer_id -> { "position": Vector3, "yaw": float }
 var _enemies: Dictionary = {}  # String combatant_id -> HeroPlaceholder
+var _npcs: Dictionary = {}  # String npc_id -> HeroPlaceholder (M1.5)
+var _npc_targets: Dictionary = {}  # String npc_id -> { "position": Vector3, "yaw": float }
+var _props: Dictionary = {}  # String prop_id -> Node3D (M1.5)
 var _local_hero: HeroPlaceholder = null
 var _local_predictor: LocalHeroPredictor = null
 var _camera_target_peer_id: int = -1
 var _hero_panel: HeroPanel = null
 var _combat_panel: CombatPanel = null
+var _gm_console: GmConsole = null
 var _trigger_marker: Node3D = null
 var _combat_active: bool = false
 var _resync_after_combat: bool = false
+var _paused_by_gm: bool = false
+var _gm_possessed_id: String = ""
+var _gm_input_seq: int = 0
+var _gm_notice_until_ms: int = 0
 var _transitioning: bool = false
 
 
@@ -60,6 +74,14 @@ func _ready() -> void:
 	_combat_panel = CombatPanel.new()
 	_combat_panel.name = "CombatPanel"
 	_hud.add_child(_combat_panel)
+	# M1.5: консоль Мастера создаётся только для роли gm.
+	if NetSession.get_local_role_string() == SessionService.ROLE_GM:
+		_gm_console = GmConsole.new()
+		_gm_console.name = "GmConsole"
+		_gm_console.world = self
+		_hud.add_child(_gm_console)
+		if _hero_panel.visible:
+			_hero_panel.hide_panel()
 	_leave_button.pressed.connect(_on_leave_pressed)
 	NetSession.state_changed.connect(_on_state_changed)
 	NetSession.session_ended.connect(_on_session_ended)
@@ -67,22 +89,44 @@ func _ready() -> void:
 	NetSession.world_state_changed.connect(_on_world_state_changed)
 	NetSession.hero_roster_changed.connect(_on_hero_roster_changed)
 	NetSession.encounter_changed.connect(_on_encounter_changed)
+	NetSession.world_info_changed.connect(_on_world_info_changed)
+	NetSession.gm_notice.connect(_on_gm_notice)
 	_on_state_changed(NetSession.snapshot)
 	if not NetSession.latest_encounter.is_empty():
 		_on_encounter_changed(NetSession.latest_encounter)
+	if not NetSession.latest_world_info.is_empty():
+		_on_world_info_changed(NetSession.latest_world_info)
 	if not NetSession.latest_world_snapshot.is_empty():
 		_on_world_state_changed(NetSession.latest_world_snapshot)
 
 
 func _process(delta: float) -> void:
 	_smooth_remote_heroes(delta)
+	_smooth_npcs(delta)
+	_update_gm_notice_expiry()
+
+
+func _physics_process(_delta: float) -> void:
+	_send_gm_possession_input()
 
 
 func _unhandled_input(event: InputEvent) -> void:
 	if event.is_action_pressed(&"toggle_hero_panel") and not event.is_echo():
 		if _hero_panel != null:
-			_hero_panel.toggle_panel()
+			if _hero_panel.visible:
+				_hero_panel.hide_panel()
+			else:
+				if _gm_console != null and _gm_console.visible:
+					_gm_console.visible = false
+				_hero_panel.toggle_panel()
 		get_viewport().set_input_as_handled()
+		return
+	if event.is_action_pressed(&"toggle_gm_console") and not event.is_echo():
+		if _gm_console != null:
+			if not _gm_console.visible and _hero_panel != null and _hero_panel.visible:
+				_hero_panel.hide_panel()
+			_gm_console.toggle_panel()
+			get_viewport().set_input_as_handled()
 		return
 	if _combat_active and event is InputEventMouseButton:
 		var mouse_event: InputEventMouseButton = event
@@ -97,8 +141,7 @@ func _unhandled_input(event: InputEvent) -> void:
 func _on_hero_roster_changed(_roster: Dictionary) -> void:
 	if _transitioning:
 		return
-	if not _combat_active and not _resync_after_combat:
-		_sync_predictor_with_hero_state()
+	_sync_predictor_with_hero_state()
 	# Успешное действие с героем сбрасывает старую ошибку в HUD (панель обновляется сама).
 	_refresh_hud(NetSession.snapshot)
 
@@ -224,12 +267,15 @@ func _configure_camera_for_non_player(local_peer_id: int) -> void:
 		_camera_target_peer_id = local_peer_id
 
 
-## Герой без сознания/погибший (HP ≤ 0) не двигается в исследовании: предсказание на паузе.
+## Предсказание локального героя активно только в исследовании: не в бою, не на паузе Мастера,
+## не в момент пост-боевой синхронизации и пока герой в сознании (HP > 0).
 func _sync_predictor_with_hero_state() -> void:
 	if _local_predictor == null:
 		return
-	var can_move: bool = _local_hero_can_move()
-	if not can_move:
+	var should_run: bool = (
+		not _combat_active and not _paused_by_gm and not _resync_after_combat and _local_hero_can_move()
+	)
+	if not should_run:
 		if _local_predictor.is_active():
 			_local_predictor.set_active(false)
 		return
@@ -254,6 +300,7 @@ func _local_hero_can_move() -> bool:
 func _on_world_state_changed(world_snapshot: Dictionary) -> void:
 	if _transitioning:
 		return
+	_update_npc_targets(world_snapshot)
 	if _resync_after_combat:
 		_resync_after_combat = false
 		_resume_after_combat(world_snapshot)
@@ -288,7 +335,8 @@ func _resume_after_combat(world_snapshot: Dictionary) -> void:
 	var own_variant: Variant = heroes_state.get(_local_predictor.peer_id, null)
 	if own_variant is Dictionary:
 		_local_predictor.resync_from_snapshot(own_variant as Dictionary)
-	_local_predictor.set_active(_local_hero_can_move())
+	_local_predictor.set_active(false)
+	_sync_predictor_with_hero_state()
 
 
 func _smooth_remote_heroes(delta: float) -> void:
@@ -307,6 +355,208 @@ func _smooth_remote_heroes(delta: float) -> void:
 		var target_position: Vector3 = target["position"]
 		hero.global_position = hero.global_position.lerp(target_position, weight)
 		hero.rotation.y = lerp_angle(hero.rotation.y, float(target["yaw"]), weight)
+
+
+## --- M1.5: мир Мастера — NPC, объекты, пауза, вселение, сообщения ---
+
+func _on_world_info_changed(world_info: Dictionary) -> void:
+	if _transitioning or world_info.is_empty():
+		return
+	_sync_npcs(world_info)
+	_sync_props(world_info)
+	var paused_now: bool = bool(world_info.get("paused", false))
+	if paused_now != _paused_by_gm:
+		_paused_by_gm = paused_now
+		if _pause_label != null:
+			_pause_label.visible = _paused_by_gm
+		_sync_predictor_with_hero_state()
+	var possessed_now: String = str(world_info.get("possessed", ""))
+	if possessed_now != _gm_possessed_id:
+		_apply_possession_change(possessed_now)
+	_refresh_hud(NetSession.snapshot)
+
+
+func _sync_npcs(world_info: Dictionary) -> void:
+	var npcs_info: Dictionary = world_info.get("npcs", {}) as Dictionary
+	var active_ids: Array[String] = []
+	for id_variant: Variant in world_info.get("order", []) as Array:
+		var npc_id: String = str(id_variant)
+		if not npcs_info.has(npc_id):
+			continue
+		active_ids.append(npc_id)
+		var npc: Dictionary = npcs_info[npc_id] as Dictionary
+		var node: HeroPlaceholder = _npcs.get(npc_id) as HeroPlaceholder
+		var color: Color = npc.get("color", Color(0.45, 0.62, 0.9, 1.0)) as Color
+		if node == null:
+			node = _instantiate_placeholder()
+			node.name = "Npc_%s" % npc_id.replace(":", "_")
+			_npcs_root.add_child(node)
+			node.setup_world_actor(npc_id, str(npc.get("name", "NPC")), color)
+			var npc_cell: Vector2i = npc.get("cell", Vector2i.ZERO) as Vector2i
+			node.global_position = GridMetrics.cell_center(npc_cell)
+			_npc_targets[npc_id] = {"position": node.global_position, "yaw": node.rotation.y}
+			_npcs[npc_id] = node
+		node.update_world_actor_view(str(npc.get("name", "NPC")), color, bool(npc.get("possessed", false)))
+	for existing_key: Variant in _npcs.keys():
+		var existing_id: String = str(existing_key)
+		if not active_ids.has(existing_id):
+			var stale: HeroPlaceholder = _npcs[existing_id] as HeroPlaceholder
+			_npcs.erase(existing_id)
+			_npc_targets.erase(existing_id)
+			if is_instance_valid(stale):
+				stale.queue_free()
+
+
+func _sync_props(world_info: Dictionary) -> void:
+	var props_info: Dictionary = world_info.get("props", {}) as Dictionary
+	for id_variant: Variant in world_info.get("order", []) as Array:
+		var prop_id: String = str(id_variant)
+		if not props_info.has(prop_id) or _props.has(prop_id):
+			continue
+		var prop: Dictionary = props_info[prop_id] as Dictionary
+		var node: Node3D = _build_spawned_prop_node(prop)
+		_spawned_props_root.add_child(node)
+		_props[prop_id] = node
+	for existing_key: Variant in _props.keys():
+		var existing_id: String = str(existing_key)
+		if not props_info.has(existing_id):
+			var stale_node: Node3D = _props[existing_id] as Node3D
+			_props.erase(existing_id)
+			if is_instance_valid(stale_node):
+				stale_node.queue_free()
+
+
+func _build_spawned_prop_node(prop: Dictionary) -> Node3D:
+	var shape: String = str(prop.get("shape", "box"))
+	var size: Vector3 = prop.get("size", Vector3(0.9, 0.9, 0.9)) as Vector3
+	var color: Color = prop.get("color", Color(0.48, 0.32, 0.19, 1.0)) as Color
+	var material: StandardMaterial3D = StandardMaterial3D.new()
+	material.albedo_color = color
+	material.roughness = 0.85
+	var mesh: PrimitiveMesh = null
+	if shape == "cylinder":
+		var cylinder: CylinderMesh = CylinderMesh.new()
+		cylinder.top_radius = size.x
+		cylinder.bottom_radius = size.x
+		cylinder.height = size.y
+		mesh = cylinder
+	else:
+		var box: BoxMesh = BoxMesh.new()
+		box.size = size
+		mesh = box
+	mesh.material = material
+	var instance: MeshInstance3D = MeshInstance3D.new()
+	instance.name = "SpawnedProp_%s" % str(prop.get("id", "prop")).replace(":", "_")
+	instance.mesh = mesh
+	var prop_position: Vector3 = prop.get("position", Vector3.ZERO) as Vector3
+	instance.position = Vector3(prop_position.x, GROUND_LEVEL + size.y * 0.5, prop_position.z)
+	instance.rotation.y = float(prop.get("yaw", 0.0))
+	return instance
+
+
+func _update_npc_targets(world_snapshot: Dictionary) -> void:
+	var npcs_state: Dictionary = world_snapshot.get("npcs", {}) as Dictionary
+	for npc_key: Variant in npcs_state.keys():
+		var npc_id: String = str(npc_key)
+		var entry_variant: Variant = npcs_state[npc_key]
+		if not (entry_variant is Dictionary):
+			continue
+		var entry: Dictionary = entry_variant
+		var position_value: Variant = entry.get("p", Vector3.ZERO)
+		if position_value is Vector3:
+			_npc_targets[npc_id] = {"position": position_value, "yaw": float(entry.get("yaw", 0.0))}
+
+
+func _smooth_npcs(delta: float) -> void:
+	if _npc_targets.is_empty():
+		return
+	var weight: float = 1.0 - exp(-REMOTE_SMOOTHING * delta)
+	for npc_key: Variant in _npc_targets.keys():
+		var npc_id: String = str(npc_key)
+		var node_variant: Variant = _npcs.get(npc_id)
+		if not (node_variant is HeroPlaceholder):
+			continue
+		var node: HeroPlaceholder = node_variant as HeroPlaceholder
+		var target: Dictionary = _npc_targets[npc_id]
+		var target_position: Vector3 = target["position"] as Vector3
+		node.global_position = node.global_position.lerp(target_position, weight)
+		node.rotation.y = lerp_angle(node.rotation.y, float(target["yaw"]), weight)
+
+
+## Вселение Мастера: камера следует за вселённым NPC, WASD ведёт его; при освобождении — свободная камера.
+func _apply_possession_change(new_id: String) -> void:
+	_gm_possessed_id = new_id
+	_gm_input_seq = 0
+	if NetSession.get_local_role_string() != SessionService.ROLE_GM:
+		return
+	var local_peer_id: int = NetSession.local_peer_id
+	if not new_id.is_empty() and _npcs.has(new_id):
+		var npc_node: HeroPlaceholder = _npcs[new_id] as HeroPlaceholder
+		_camera_rig.pan_input_enabled = false
+		_camera_rig.follow_enabled = true
+		_camera_rig.set_free_mode(false)
+		_camera_rig.set_follow_target(npc_node, true)
+		_camera_target_peer_id = -1
+	else:
+		_camera_rig.pan_input_enabled = true
+		_camera_rig.follow_enabled = false
+		_camera_rig.set_follow_target(null, false)
+		_camera_rig.set_free_mode(true)
+		_camera_target_peer_id = local_peer_id
+
+
+## Ручной ввод вселённого NPC: 8-way относительно камеры, отправляется каждый физический тик (как у героя).
+func _send_gm_possession_input() -> void:
+	if _gm_console == null or _gm_possessed_id.is_empty():
+		return
+	if NetSession.get_local_role_string() != SessionService.ROLE_GM:
+		return
+	var input_vector: Vector2 = Vector2.ZERO
+	if not _camera_rig.is_free_mode():
+		input_vector = Input.get_vector(&"move_left", &"move_right", &"move_up", &"move_down")
+	var direction: Vector3 = HeroInput.camera_relative_direction(_camera_rig, input_vector)
+	_gm_input_seq += 1
+	NetSession.send_gm_npc_input(_gm_input_seq, direction)
+
+
+func _on_gm_notice(text: String) -> void:
+	if _gm_notice_label == null:
+		return
+	_gm_notice_label.text = text
+	_gm_notice_label.visible = not text.is_empty()
+	_gm_notice_until_ms = Time.get_ticks_msec() + 8000
+
+
+func _update_gm_notice_expiry() -> void:
+	if _gm_notice_label == null or not _gm_notice_label.visible:
+		return
+	if Time.get_ticks_msec() > _gm_notice_until_ms:
+		_gm_notice_label.visible = false
+		_gm_notice_label.text = ""
+
+
+## Клетка для спавна Мастером: клетка в центре камеры (или ближайшая свободная рядом).
+func spawn_cell_from_camera() -> Vector2i:
+	var focus: Vector3 = _camera_rig.get_focus_target()
+	var center: Vector2i = GridMetrics.world_to_cell(Vector3(focus.x, 0.0, focus.z))
+	var occupied: Dictionary = {}
+	var info: Dictionary = NetSession.latest_world_info
+	for prop_variant: Variant in (info.get("props", {}) as Dictionary).values():
+		var prop: Dictionary = prop_variant as Dictionary
+		if bool(prop.get("blocking", true)):
+			occupied[prop.get("cell", Vector2i.ZERO) as Vector2i] = true
+	for npc_variant: Variant in (info.get("npcs", {}) as Dictionary).values():
+		var npc: Dictionary = npc_variant as Dictionary
+		occupied[npc.get("cell", Vector2i.ZERO) as Vector2i] = true
+	for radius: int in range(0, 8):
+		for dx: int in range(-radius, radius + 1):
+			for dy: int in range(-radius, radius + 1):
+				if absi(dx) + absi(dy) != radius:
+					continue
+				var cell: Vector2i = center + Vector2i(dx, dy)
+				if ArenaLayout.is_walkable(cell) and not occupied.has(cell):
+					return cell
+	return center
 
 
 ## --- Бой (M1.4) ---
@@ -475,25 +725,29 @@ func _refresh_hud(current_snapshot: Dictionary) -> void:
 	var world_id: String = str(current_snapshot.get("world_id", SessionService.DEFAULT_WORLD_ID))
 	var seed_value: int = int(current_snapshot.get("world_seed", 0))
 	var connected_count: int = int(current_snapshot.get("connected_count", 0))
-	_session_label.text = "M1.4 · Мир: %s · seed %d · участников: %d" % [world_id, seed_value, connected_count]
+	_session_label.text = "M1.5 · Мир: %s · seed %d · участников: %d" % [world_id, seed_value, connected_count]
 
 	var local_participant: Dictionary = NetSession.get_local_participant()
 	var local_role: String = str(local_participant.get("role", "player"))
 	var local_slot: int = int(local_participant.get("slot", 0))
 	var local_name: String = str(local_participant.get("name", "—"))
 	var role_color: Color = HeroPalette.role_color(local_role, local_slot)
+	if _pause_label != null:
+		_pause_label.visible = _paused_by_gm
 	if _combat_active:
 		var encounter_name: String = str(NetSession.latest_encounter.get("display_name", "Бой"))
 		_notice_label.text = "Бой: %s. Панель боя справа: атака, трюки, заклинания и завершение хода." % encounter_name
 		_help_label.text = "Бой: клик по подсвеченной клетке — перемещение · кнопки действий — на панели справа · C — панель героя (экипировка)"
+		if local_role == SessionService.ROLE_GM:
+			_help_label.text = "Мастер в бою: G — консоль (арбитр Knave, журнал бросков) · свободная камера: СКМ + мышь · колесо — зум"
 	elif local_role == SessionService.ROLE_PLAYER:
 		_role_label.text = "Вы: Игрок %d · %s" % [local_slot, local_name]
-		_notice_label.text = "M1.4: создайте героя в панели слева (C). Красная зона у северной стены запускает бой с патрулём гоблинов."
+		_notice_label.text = "M1.5: создайте героя в панели слева (C). Красная зона у северной стены запускает бой с патрулём гоблинов. Патрульных NPC можно встретить у западной стены."
 		_help_label.text = "WASD — движение · Tab — Follow / Free · колесо — зум · C — панель героя"
 	elif local_role == SessionService.ROLE_GM:
 		_role_label.text = "Вы: Мастер · %s" % local_name
-		_notice_label.text = "Режим Мастера: камера свободна, бой идёт на панели справа. GM-консоль появится на этапе M1.5."
-		_help_label.text = "Свободная камера: WASD или СКМ + мышь — панорамирование · колесо — зум · C — панель партии"
+		_notice_label.text = "Режим Мастера: G — консоль (мир, NPC/объекты, пауза, арбитр Knave, сообщения игрокам). Бой идёт на панели справа."
+		_help_label.text = "G — консоль Мастера · свободная камера: WASD / СКМ + мышь · колесо — зум · C — панель партии"
 	else:
 		_role_label.text = "Вы: Наблюдатель · %s" % local_name
 		_notice_label.text = "Режим наблюдателя: камера свободна, бой идёт на панели справа."

@@ -90,7 +90,8 @@ var _roster: HeroRoster = null
 var _dice: KnaveDice = null
 var _combatants: Dictionary = {}  # String id -> Combatant
 var _order: Array[String] = []
-var _blocked_base: Dictionary = {}  # Vector2i -> true (статичные препятствия арены)
+var _blocked_base: Dictionary = {}  # Vector2i -> true (статичные препятствия арены + блокирующие объекты мира)
+var _extra_blocked_cells: Array[Vector2i] = []  # клетки объектов Мастера (для отдельного текста ошибки)
 var _log: Array[Dictionary] = []
 var _log_seq: int = 0
 var _rolls: Array[Dictionary] = []
@@ -107,7 +108,8 @@ func start(
 	definition: EncounterData,
 	roster: HeroRoster,
 	dice: KnaveDice,
-	hero_positions: Dictionary = {}
+	hero_positions: Dictionary = {},
+	extra_blocked: Array[Vector2i] = []
 ) -> String:
 	if definition == null:
 		return "Встреча не найдена"
@@ -119,7 +121,9 @@ func start(
 	_definition = definition
 	_roster = roster
 	_dice = dice
-	_blocked_base = CombatGrid.make_blocked()
+	# extra_blocked — клетки, занятые блокирующими объектами мира (например, заспавненными Мастером).
+	_extra_blocked_cells = extra_blocked.duplicate()
+	_blocked_base = CombatGrid.make_blocked(extra_blocked)
 	encounter_id = definition.id
 	display_name = definition.display_name
 	status = Status.ACTIVE
@@ -185,6 +189,7 @@ func _reset_state() -> void:
 	_combatants.clear()
 	_order.clear()
 	_blocked_base.clear()
+	_extra_blocked_cells.clear()
 	_log.clear()
 	_log_seq = 0
 	_rolls.clear()
@@ -225,7 +230,7 @@ func request_move(peer_id: int, to: Vector2i) -> String:
 		return ""
 	if not ArenaLayout.is_in_bounds(to):
 		return "Клетка за пределами арены"
-	if not ArenaLayout.is_walkable(to):
+	if not ArenaLayout.is_walkable(to) or _extra_blocked_cells.has(to):
 		return "Клетка занята препятствием"
 	var blocked: Dictionary = _blocked_cells(c.id)
 	if blocked.has(to):
@@ -259,6 +264,8 @@ func request_second_move(peer_id: int) -> String:
 	if not bool(check["ok"]):
 		return str(check["error"])
 	var c: Combatant = check["combatant"] as Combatant
+	if c.arbiter_free_stunt:
+		return "В этом ходу по режиму B доступен только трюк"
 	if c.action_used:
 		return "Действие уже использовано"
 	c.action_used = true
@@ -274,6 +281,8 @@ func request_attack(peer_id: int, target_id: String) -> String:
 	if not bool(check["ok"]):
 		return str(check["error"])
 	var c: Combatant = check["combatant"] as Combatant
+	if c.arbiter_free_stunt:
+		return "В этом ходу по режиму B доступен только трюк"
 	if c.action_used:
 		return "Действие уже использовано"
 	var t: Combatant = _combatants.get(target_id) as Combatant
@@ -285,6 +294,13 @@ func request_attack(peer_id: int, target_id: String) -> String:
 	c.action_used = true
 	_face_towards(c, t.cell)
 	_execute_attack(c, t)
+	# Преимущество Мастера по режиму B: атака не завершает действие — в этом же ходу можно сделать трюк.
+	if c.arbiter_combo:
+		c.arbiter_combo = false
+		c.arbiter_free_stunt = true
+		c.action_used = false
+		if status == Status.ACTIVE:
+			_log_add("arbiter", "Преимущество (режим B): %s атаковал и может совершить трюк в этом же ходу." % c.display_name, c.id, t.id)
 	_check_end_conditions()
 	changed.emit()
 	return ""
@@ -295,7 +311,7 @@ func request_stunt(peer_id: int, stunt: String, target_id: String) -> String:
 	if not bool(check["ok"]):
 		return str(check["error"])
 	var c: Combatant = check["combatant"] as Combatant
-	if c.action_used:
+	if c.action_used and not c.arbiter_free_stunt:
 		return "Действие уже использовано"
 	if not STUNTS.has(stunt):
 		return "Неизвестный трюк: %s" % stunt
@@ -340,7 +356,9 @@ func request_stunt(peer_id: int, stunt: String, target_id: String) -> String:
 			"ability": KnaveRules.ABILITY_STR, "defend_ability": defend_ability,
 		}
 	)
+	c.arbiter_mode = ""
 	c.action_used = true
+	c.arbiter_free_stunt = false
 	_face_towards(c, t.cell)
 	var roll_text: String = format_roll(roll)
 	if not bool(roll["success"]):
@@ -373,6 +391,8 @@ func request_cast(peer_id: int, spell_uid: int, target_id: String) -> String:
 	if not bool(check["ok"]):
 		return str(check["error"])
 	var c: Combatant = check["combatant"] as Combatant
+	if c.arbiter_free_stunt:
+		return "В этом ходу по режиму B доступен только трюк"
 	if c.action_used:
 		return "Действие уже использовано"
 	var hero: KnaveHero = _roster.get_hero(peer_id)
@@ -466,6 +486,9 @@ func request_end_turn(peer_id: int) -> String:
 	c.finished = true
 	c.movement_left = 0
 	c.action_used = true
+	c.arbiter_mode = ""
+	c.arbiter_combo = false
+	c.arbiter_free_stunt = false
 	_log_add("turn_end", "%s завершает ход." % c.display_name, c.id)
 	_advance_if_heroes_done()
 	changed.emit()
@@ -481,6 +504,160 @@ func validate_equipment_change(peer_id: int) -> String:
 	if c.action_used:
 		return "После действия экипировку менять нельзя"
 	return ""
+
+
+## --- M1.5: крючки арбитра Мастера ---
+
+const ARBITER_STATES: Array[String] = ["none", STUNT_PRONE, STUNT_DISARM, "asleep"]
+
+
+func _validate_gm_target(target_id: String) -> Dictionary:
+	if status != Status.ACTIVE:
+		return {"ok": false, "error": "Сейчас нет активного боя", "combatant": null}
+	var c: Combatant = _combatants.get(target_id) as Combatant
+	if c == null:
+		return {"ok": false, "error": "Участник не найден: %s" % target_id, "combatant": null}
+	if not c.alive or c.fled:
+		return {"ok": false, "error": "%s вне боя" % c.display_name, "combatant": c}
+	return {"ok": true, "error": "", "combatant": c}
+
+
+## Мастер выдаёт преимущество/помеху на следующий бросок d20 цели (атака или трюк).
+## kind: "advantage" | "disadvantage"; mode: "A" — преимущество на бросок,
+## "B" — атака + трюк в одном ходу без преимущества (только героям).
+func gm_grant_arbiter(target_id: String, kind: String, mode: String = "A") -> String:
+	var check: Dictionary = _validate_gm_target(target_id)
+	if not bool(check["ok"]):
+		return str(check["error"])
+	var c: Combatant = check["combatant"] as Combatant
+	if not c.conscious:
+		return "%s без сознания" % c.display_name
+	var normalized_kind: String = str(kind).strip_edges().to_lower()
+	if normalized_kind != "advantage" and normalized_kind != "disadvantage":
+		return "Неизвестный вид арбитража: %s" % kind
+	var normalized_mode: String = str(mode).strip_edges().to_upper()
+	if normalized_kind == "advantage" and normalized_mode == "B":
+		if not c.is_hero():
+			return "Режим B (атака + трюк) доступен только героям"
+		c.arbiter_mode = ""
+		c.arbiter_combo = true
+		c.arbiter_free_stunt = false
+		_log_add("arbiter", "Мастер: %s получает преимущество (режим B — атака и трюк в одном ходу)." % c.display_name, c.id)
+	else:
+		c.arbiter_mode = KnaveRules.MODE_ADVANTAGE if normalized_kind == "advantage" else KnaveRules.MODE_DISADVANTAGE
+		c.arbiter_combo = false
+		_log_add(
+			"arbiter",
+			"Мастер: %s получает %s на следующий бросок атаки или трюка." % [
+				c.display_name, "преимущество" if normalized_kind == "advantage" else "помеху"
+			],
+			c.id
+		)
+	changed.emit()
+	return ""
+
+
+## Снять с участника арбитражные эффекты Мастера (преимущество/помеха/режим B).
+func gm_clear_arbiter(target_id: String) -> String:
+	var check: Dictionary = _validate_gm_target(target_id)
+	if not bool(check["ok"]):
+		return str(check["error"])
+	var c: Combatant = check["combatant"] as Combatant
+	c.arbiter_mode = ""
+	c.arbiter_combo = false
+	c.arbiter_free_stunt = false
+	_log_add("arbiter", "Мастер снимает арбитражные эффекты с %s." % c.display_name, c.id)
+	changed.emit()
+	return ""
+
+
+## Проверка морали по требованию Мастера (только противник в бою). 2d6 > морали — бежит.
+## Возвращает {ok, error, total, morale, fled, roll}.
+func gm_force_morale(target_id: String) -> Dictionary:
+	var check: Dictionary = _validate_gm_target(target_id)
+	if not bool(check["ok"]):
+		return {"ok": false, "error": str(check["error"]), "total": 0, "morale": 0, "fled": false, "roll": {}}
+	var c: Combatant = check["combatant"] as Combatant
+	if not c.is_enemy():
+		return {"ok": false, "error": "Проверка морали доступна только противникам", "total": 0, "morale": 0, "fled": false, "roll": {}}
+	if c.fled:
+		return {"ok": false, "error": "%s уже сбежал" % c.display_name, "total": 0, "morale": c.morale, "fled": true, "roll": {}}
+	if not c.conscious:
+		return {"ok": false, "error": "%s без сознания" % c.display_name, "total": 0, "morale": c.morale, "fled": false, "roll": {}}
+	if c.asleep:
+		return {"ok": false, "error": "%s спит и не может бежать" % c.display_name, "total": 0, "morale": c.morale, "fled": false, "roll": {}}
+	var roll: Dictionary = _roll_morale_for_combatant(c, "Мастер")
+	var total: int = 0
+	for die_variant: Variant in roll.get("dice", []):
+		total += int(die_variant)
+	changed.emit()
+	return {"ok": true, "error": "", "total": total, "morale": c.morale, "fled": c.fled, "roll": roll}
+
+
+## Трюк Мастера: цель делает спасбросок d20 + бонус(ability) > dc; при провале получает состояние.
+## state: "none" | "prone" | "disarm" | "asleep". Возвращает {ok, error, saved, applied, roll, text}.
+func gm_stunt(target_id: String, ability: String, dc: int, state: String, label: String = "") -> Dictionary:
+	var check: Dictionary = _validate_gm_target(target_id)
+	if not bool(check["ok"]):
+		return {"ok": false, "error": str(check["error"]), "saved": false, "applied": false, "roll": {}, "text": ""}
+	var c: Combatant = check["combatant"] as Combatant
+	if not c.conscious:
+		return {"ok": false, "error": "%s без сознания" % c.display_name, "saved": false, "applied": false, "roll": {}, "text": ""}
+	var ability_key: String = KnaveRules.normalize_ability(ability)
+	if ability_key.is_empty():
+		return {"ok": false, "error": "Неизвестная характеристика: %s" % ability, "saved": false, "applied": false, "roll": {}, "text": ""}
+	if dc < 1 or dc > 40:
+		return {"ok": false, "error": "Сложность должна быть от 1 до 40", "saved": false, "applied": false, "roll": {}, "text": ""}
+	var state_key: String = str(state).strip_edges().to_lower()
+	if not ARBITER_STATES.has(state_key):
+		return {"ok": false, "error": "Неизвестное состояние: %s" % state, "saved": false, "applied": false, "roll": {}, "text": ""}
+	var stunt_label: String = label.strip_edges()
+	if stunt_label.is_empty():
+		stunt_label = "Трюк Мастера"
+	var roll: Dictionary = _roll_check(
+		c.save_bonus(ability_key), dc, KnaveRules.MODE_NORMAL, "gm_stunt_save", c.actor_key(),
+		"Трюк Мастера «%s»: спасбросок %s — %s" % [stunt_label, ability_key.to_upper(), c.display_name], 0,
+		{"target": c.id, "ability": ability_key, "dc": dc, "state": state_key, "label": stunt_label}
+	)
+	var saved: bool = bool(roll.get("success", false))
+	var effect_text: String = ""
+	if saved:
+		effect_text = "Эффект не применён."
+	else:
+		match state_key:
+			STUNT_PRONE:
+				c.prone = true
+				effect_text = "Цель сбита с ног."
+			STUNT_DISARM:
+				c.disarmed = true
+				effect_text = "Цель обезоружена."
+			"asleep":
+				c.asleep = true
+				effect_text = "Цель засыпает."
+			_:
+				effect_text = "Состояние не назначалось."
+	var text: String = "Мастер: трюк «%s» против %s — %s. %s" % [stunt_label, c.display_name, format_roll(roll), effect_text]
+	_log_add("arbiter", text, c.id, "", roll)
+	_check_end_conditions()
+	changed.emit()
+	return {"ok": true, "error": "", "saved": saved, "applied": (not saved and state_key != "none"), "roll": roll, "text": text}
+
+
+## Добавить запись Мастера в журнал боя (проверки/спасброски, назначенные Мастером) и разослать снапшот.
+func gm_add_log(kind: String, text: String, roll: Dictionary = {}) -> void:
+	if status == Status.IDLE:
+		return
+	if not roll.is_empty():
+		var roll_id: int = int(roll.get("roll_id", 0))
+		var known: bool = false
+		for existing: Dictionary in _rolls:
+			if int(existing.get("roll_id", 0)) == roll_id:
+				known = true
+				break
+		if not known:
+			_rolls.append(roll.duplicate(true))
+	_log_add(kind, text, "", "", roll)
+	changed.emit()
 
 
 ## --- Таймер хода ---
@@ -622,6 +799,11 @@ func _combatant_snapshot(c: Combatant) -> Dictionary:
 		"hd": c.hd,
 		"weapon": weapon,
 		"spell": _hero_spell_view(c),
+		"arbiter": {
+			"mode": c.arbiter_mode,
+			"combo": c.arbiter_combo,
+			"free_stunt": c.arbiter_free_stunt,
+		},
 		"reachable": reachable,
 		"can_act": can_act,
 	}
@@ -766,10 +948,16 @@ func _begin_round() -> void:
 			c.finished = true
 			c.movement_left = 0
 			c.action_used = true
+			c.arbiter_mode = ""
+			c.arbiter_combo = false
+			c.arbiter_free_stunt = false
 			continue
 		c.finished = false
 		c.action_used = false
 		c.movement_left = c.effective_speed()
+		# Арбитражные эффекты Мастера (преимущество/помеха/режим B) НЕ сбрасываются в начале раунда:
+		# они действуют до следующего броска атаки/трюка цели, отмены Мастером или завершения хода героя.
+		# Так Мастер может выдать преимущество противнику в фазе героев — оно сработает в фазе противников.
 	turn_time_left = TURN_TIME_LIMIT if active_side == Combatant.TEAM_HEROES else 0.0
 	_log_add(
 		"initiative",
@@ -967,6 +1155,8 @@ func _blocked_cells(exclude_id: String) -> Dictionary:
 
 func _weapon_profile(c: Combatant) -> Dictionary:
 	if c.is_hero():
+		if c.disarmed:
+			return _unarmed_profile()
 		var hero: KnaveHero = _roster.get_hero(c.peer_id)
 		if hero != null:
 			for entry: InventoryEntry in hero.inventory.get_held_entries():
@@ -1059,6 +1249,9 @@ func _hero_spell_view(c: Combatant) -> Dictionary:
 # --- Боевые резолверы ---
 
 func _roll_mode(attacker: Combatant, target: Combatant, melee: bool) -> String:
+	# Арбитраж Мастера имеет приоритет над автоматическими источниками преимущества/помехи.
+	if not attacker.arbiter_mode.is_empty():
+		return KnaveRules.normalize_mode(attacker.arbiter_mode)
 	var advantage: bool = (melee and target.prone) or target.asleep or target.disarmed or attacker.hasted
 	var disadvantage: bool = attacker.prone
 	if advantage and not disadvantage:
@@ -1084,6 +1277,8 @@ func _execute_attack(c: Combatant, t: Combatant, profile_override: Dictionary = 
 			"weapon_item_id": str(profile["item_id"]), "target_armor_class": target_ac,
 		}
 	)
+	# Арбитражный режим Мастера расходуется на этот бросок.
+	c.arbiter_mode = ""
 	var roll_text: String = format_roll(roll)
 	var result: Dictionary = {"hit": false, "critical": false, "fumble": false, "damage": 0, "roll": roll, "target_defeated": false}
 	if bool(roll["is_natural_1"]):

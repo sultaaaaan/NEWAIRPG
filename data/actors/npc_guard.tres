@@ -1,0 +1,20 @@
+[gd_resource type="Resource" script_class="NpcData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/world/npc_data.gd" id="1_npc"]
+
+[resource]
+script = ExtResource("1_npc")
+id = "npc_guard"
+display_name = "Стражник перекрёстка"
+description = "Патрульный стражник западной стороны площади. Ходит между точками маршрута; Мастер может вселиться в него и вести вручную."
+hd = 1
+hp = 5
+armor_class = 13
+attack_bonus = 1
+damage_sides = 6
+morale = 8
+move_speed = 2.4
+color = Color(0.36, 0.56, 0.86, 1)
+spawn_cell = Vector2i(-5, -3)
+patrol_cells = Array[Vector2i]([Vector2i(-5, -3), Vector2i(-5, 3)])
+tags = Array[String](["guard", "crossroads"])

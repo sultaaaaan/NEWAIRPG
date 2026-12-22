@@ -1,0 +1,13 @@
+[gd_resource type="Resource" script_class="PropData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/world/prop_data.gd" id="1_prop"]
+
+[resource]
+script = ExtResource("1_prop")
+id = "barrel"
+display_name = "Бочка"
+description = "Дубовая бочка. Занимает клетку и непроходима в бою."
+shape = "cylinder"
+size = Vector3(0.42, 1.0, 0.42)
+color = Color(0.36, 0.24, 0.15, 1)
+blocking = true

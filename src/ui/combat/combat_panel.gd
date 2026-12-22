@@ -241,7 +241,9 @@ func _rebuild() -> void:
 		var actions_row: HBoxContainer = HBoxContainer.new()
 		actions_row.add_theme_constant_override("separation", 8)
 		_content.add_child(actions_row)
-		var second_move_button: Button = _make_button("Второе перемещение", Callable(), bool(local.get("action_used", true)))
+		var local_arbiter: Dictionary = local.get("arbiter", {}) as Dictionary
+		var local_free_stunt: bool = bool(local_arbiter.get("free_stunt", false))
+		var second_move_button: Button = _make_button("Второе перемещение", Callable(), bool(local.get("action_used", true)) or local_free_stunt)
 		second_move_button.pressed.connect(_on_second_move_pressed)
 		actions_row.add_child(second_move_button)
 		var end_turn_button: Button = _make_button("Завершить ход", Callable(), false)
@@ -325,7 +327,9 @@ func _build_enemy_card(enemy: Dictionary, local: Dictionary, local_can_act: bool
 	column.add_child(buttons)
 	var enemy_ok: bool = bool(enemy.get("alive", true)) and bool(enemy.get("conscious", true)) and not bool(enemy.get("fled", false))
 	var action_free: bool = not bool(local.get("action_used", false))
-	var attack_button: Button = _make_button("Атака", Callable(), not (enemy_ok and action_free and _can_attack(local, enemy)))
+	var free_stunt: bool = bool((local.get("arbiter", {}) as Dictionary).get("free_stunt", false))
+	# Режим B Мастера: после атаки в этом ходу доступен только трюк.
+	var attack_button: Button = _make_button("Атака", Callable(), not (enemy_ok and action_free and not free_stunt and _can_attack(local, enemy)))
 	attack_button.pressed.connect(_on_attack_pressed.bind(c_id))
 	buttons.add_child(attack_button)
 	var adjacent: bool = enemy_ok and action_free and CombatGrid.distance(local.get("cell", Vector2i.ZERO), enemy.get("cell", Vector2i.ZERO)) == 1
@@ -343,7 +347,7 @@ func _build_enemy_card(enemy: Dictionary, local: Dictionary, local_can_act: bool
 	if not spell.is_empty() and bool(spell.get("in_hands", false)) and not bool(spell.get("used", false)):
 		var spell_id: String = str(spell.get("spell_id", ""))
 		if spell_id == Encounter.SPELL_SLEEP:
-			var can_sleep: bool = enemy_ok and action_free and not bool(enemy.get("asleep", false)) and CombatGrid.distance(local.get("cell", Vector2i.ZERO), enemy.get("cell", Vector2i.ZERO)) <= 8
+			var can_sleep: bool = enemy_ok and action_free and not free_stunt and not bool(enemy.get("asleep", false)) and CombatGrid.distance(local.get("cell", Vector2i.ZERO), enemy.get("cell", Vector2i.ZERO)) <= 8
 			var sleep_button: Button = _make_button(_spell_short_name(spell_id), Callable(), not can_sleep)
 			sleep_button.pressed.connect(_on_cast_pressed.bind(int(spell.get("uid", 0)), c_id))
 			buttons.add_child(sleep_button)
@@ -385,7 +389,7 @@ func _build_hero_card(hero: Dictionary, is_local: bool, local: Dictionary, local
 	if spell_id != Encounter.SPELL_WARD and spell_id != Encounter.SPELL_HASTE:
 		return
 	var hero_ok: bool = bool(hero.get("alive", true)) and bool(hero.get("conscious", true)) and not bool(hero.get("fled", false))
-	var action_free: bool = not bool(local.get("action_used", false))
+	var action_free: bool = not bool(local.get("action_used", false)) and not bool((local.get("arbiter", {}) as Dictionary).get("free_stunt", false))
 	var in_range: bool = CombatGrid.distance(local.get("cell", Vector2i.ZERO), hero.get("cell", Vector2i.ZERO)) <= 8
 	var already: bool = (spell_id == Encounter.SPELL_WARD and int(hero.get("ward_bonus", 0)) > 0) or (spell_id == Encounter.SPELL_HASTE and bool(hero.get("hasted", false)))
 	var cast_button: Button = _make_button(_spell_short_name(spell_id), Callable(), not (hero_ok and action_free and in_range and not already))
@@ -539,6 +543,16 @@ func _states_suffix(c: Dictionary) -> String:
 		states.append("ускорен")
 	if int(c.get("ward_bonus", 0)) > 0:
 		states.append("оберег +%d" % int(c.get("ward_bonus", 0)))
+	var arbiter: Dictionary = c.get("arbiter", {}) as Dictionary
+	var arbiter_mode: String = str(arbiter.get("mode", ""))
+	if arbiter_mode == KnaveRules.MODE_ADVANTAGE:
+		states.append("преимущество (Мастер)")
+	elif arbiter_mode == KnaveRules.MODE_DISADVANTAGE:
+		states.append("помеха (Мастер)")
+	if bool(arbiter.get("combo", false)):
+		states.append("режим B: атака + трюк")
+	if bool(arbiter.get("free_stunt", false)):
+		states.append("режим B: доступен трюк")
 	if states.is_empty():
 		return ""
 	return " · " + ", ".join(states)
