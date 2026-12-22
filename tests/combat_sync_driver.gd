@@ -750,6 +750,23 @@ func _cell_in_enemy_range(cell: Vector2i, snap: Dictionary, reach: int) -> bool:
 
 
 ## Отойти от врага: выбрать достижимую клетку без соседей-врагов (или с минимумом соседей), откуда враг в пределах дальности.
+## Аура боя (радиус 8): клетка должна оставаться в ауре хотя бы одного другого бойца (союзника или врага),
+## иначе герой по правилам ауры вышел бы из боя, а не просто отошёл.
+const AURA_RADIUS: int = 8
+
+
+func _cell_in_others_aura(cell: Vector2i, snap: Dictionary, local_peer: int) -> bool:
+	for c_variant: Variant in (snap.get("combatants", {}) as Dictionary).values():
+		var c: Dictionary = c_variant as Dictionary
+		if str(c.get("kind", "")) == "hero" and int(c.get("peer_id", 0)) == local_peer:
+			continue
+		if not bool(c.get("alive", true)) or not bool(c.get("conscious", true)) or bool(c.get("fled", false)):
+			continue
+		if CombatGrid.distance(cell, c.get("cell", Vector2i.ZERO) as Vector2i) <= AURA_RADIUS:
+			return true
+	return false
+
+
 func _step_away(world: Node, state: Dictionary) -> void:
 	var peer: int = int(_net.get("local_peer_id"))
 	var snap: Dictionary = _net.get("latest_encounter") as Dictionary
@@ -761,6 +778,8 @@ func _step_away(world: Node, state: Dictionary) -> void:
 	for cell_variant: Variant in local.get("reachable", []) as Array:
 		var cell: Vector2i = cell_variant
 		if cell == local_cell or not _cell_in_enemy_range(cell, snap, reach):
+			continue
+		if not _cell_in_others_aura(cell, snap, peer):
 			continue
 		var score: int = _count_adjacent_enemies(cell, snap)
 		if score < best_score or (score == best_score and (cell.y < best_cell.y or (cell.y == best_cell.y and cell.x < best_cell.x))):

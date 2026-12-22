@@ -105,13 +105,17 @@ func _physics_process(delta: float) -> void:
 		return
 	var gm_paused: bool = _gm != null and _gm.paused
 	var encounter_active: bool = _encounter != null and _encounter.is_active()
-	if encounter_active:
-		# Бой пошаговый: свободное движение в исследовании заморожено; таймер хода стоит на паузе Мастера.
-		if not gm_paused:
-			_encounter.step(delta)
-	elif not gm_paused:
+	if encounter_active and not gm_paused:
+		# Бой пошаговый: таймер хода тикает, если Мастер не поставил общую паузу.
+		_encounter.step(delta)
+	if not gm_paused:
+		# Аура боя: свободные герои (вне боя) продолжают ходить в реальном времени, пока идёт бой;
+		# участники боя стоят (их ввод обнуляется в _apply_move_input). Пауза Мастера замораживает всех.
 		_movement_sim.step(delta)
-		_check_encounter_trigger()
+		if encounter_active:
+			_check_combat_aura_joins()
+		else:
+			_check_encounter_trigger()
 	if _world != null:
 		# Патруль NPC стоит на паузе и во время боя; вселённый NPC идёт по ручному вводу Мастера всегда.
 		_world.step(delta, not gm_paused and not encounter_active)
@@ -271,14 +275,18 @@ func send_move_input(input_seq: int, direction: Vector3) -> void:
 		rpc_id(HOST_PEER_ID, RPC_MOVE_INPUT, input_seq, wire_direction)
 
 
-## Применить ввод движения на сервере: во время боя и для героев без сознания/погибших
-## направление обнуляется, но seq подтверждается (клиентское предсказание сверяется по ack).
+## Применить ввод движения на сервере: на паузе Мастера, для участников пошагового боя
+## и для героев без сознания/погибших направление обнуляется, но seq подтверждается
+## (клиентское предсказание сверяется по ack). Свободные герои вне ауры боя ходят как обычно.
 func _apply_move_input(peer_id: int, input_seq: int, direction: Vector2) -> void:
 	if _movement_sim == null:
 		return
 	var effective: Vector2 = direction
-	if (_encounter != null and _encounter.is_active()) or (_gm != null and _gm.paused):
-		# Бой или пауза Мастера: свободное движение в исследовании заморожено.
+	var combatant_in_fight: bool = (
+		_encounter != null and _encounter.is_active() and _encounter.get_hero_combatant(peer_id) != null
+	)
+	if (_gm != null and _gm.paused) or combatant_in_fight:
+		# Пауза Мастера или герой — участник пошагового боя: ввод в исследовании обнуляется.
 		effective = Vector2.ZERO
 	elif _hero_roster != null:
 		# Герой без сознания/погибший (лист создан и HP ≤ 0) не двигается; черновик без листа ходить может.
@@ -859,11 +867,44 @@ func _check_encounter_trigger() -> void:
 			continue
 		var cell: Vector2i = GridMetrics.world_to_cell(state.position)
 		if definition.is_cell_in_trigger(cell):
-			_start_encounter(definition)
+			_start_encounter(definition, peer_id)
 			return
 
 
-func _start_encounter(definition: EncounterData) -> bool:
+## Кто из героев попадает в ауру боя на старте встречи (радиус Encounter.AURA_RADIUS_CELLS):
+## герой-триггер (если есть), а также все сознательные герои, чья клетка не дальше радиуса
+## от клетки триггера или от клетки любого противника встречи. Остальные остаются в реальном времени.
+func _hero_peers_in_aura(
+	definition: EncounterData, trigger_peer_id: int, trigger_cell: Variant, positions: Dictionary
+) -> Array[int]:
+	var centers: Array[Vector2i] = []
+	for index: int in range(definition.enemies.size()):
+		if index < definition.enemy_cells.size():
+			centers.append(definition.enemy_cells[index])
+		else:
+			centers.append(Vector2i(0, -6))
+	if trigger_cell is Vector2i:
+		centers.append(trigger_cell as Vector2i)
+	var hero_peers: Array[int] = []
+	for hero: KnaveHero in _hero_roster.get_heroes():
+		if hero.hp <= 0:
+			continue
+		if trigger_peer_id != 0 and hero.peer_id == trigger_peer_id:
+			hero_peers.append(hero.peer_id)
+			continue
+		if not positions.has(hero.peer_id):
+			continue
+		var hero_cell: Vector2i = GridMetrics.world_to_cell(positions[hero.peer_id] as Vector3)
+		for center: Vector2i in centers:
+			if GridMetrics.manhattan_distance(hero_cell, center) <= Encounter.AURA_RADIUS_CELLS:
+				hero_peers.append(hero.peer_id)
+				break
+	return hero_peers
+
+
+## Запуск встречи. trigger_peer_id — герой, вошедший в зону триггера (0 — принудительный старт хостом).
+## В бой вступают только герои в ауре боя; остальные продолжают ходить в реальном времени.
+func _start_encounter(definition: EncounterData, trigger_peer_id: int = 0) -> bool:
 	if _encounter != null and _encounter.is_active():
 		return false
 	var positions: Dictionary = {}
@@ -871,17 +912,27 @@ func _start_encounter(definition: EncounterData) -> bool:
 		var state: HeroMotionState = _movement_sim.get_hero_state(hero.peer_id)
 		if state != null:
 			positions[hero.peer_id] = state.position
+	var trigger_cell: Variant = null
+	if trigger_peer_id != 0 and positions.has(trigger_peer_id):
+		trigger_cell = GridMetrics.world_to_cell(positions[trigger_peer_id] as Vector3)
+	var hero_peers: Array[int] = _hero_peers_in_aura(definition, trigger_peer_id, trigger_cell, positions)
+	if hero_peers.is_empty():
+		_report_local_error("В ауре боя нет героев — встреча не началась")
+		return false
 	# Клетки блокирующих объектов, заспавненных Мастером, непроходимы и в бою.
 	var blocking_props: Array[Vector2i] = _world.blocking_cells() if _world != null else []
 	var encounter: Encounter = Encounter.new()
 	encounter.changed.connect(_on_encounter_changed)
-	var start_error: String = encounter.start(definition, _hero_roster, _hero_roster.get_dice(), positions, blocking_props)
+	var start_error: String = encounter.start(
+		definition, _hero_roster, _hero_roster.get_dice(), positions, blocking_props, hero_peers
+	)
 	if not start_error.is_empty():
 		_report_local_error(start_error)
 		return false
 	_encounter = encounter
 	_encounter_outcome_emitted = false
-	# Герои встают на боевые клетки; свободное движение и предсказание на паузе до конца боя.
+	# Участники встают на боевые клетки (их предсказание на паузе до конца боя);
+	# герои вне ауры остаются на своих местах и продолжают движение в реальном времени.
 	for hero: KnaveHero in _hero_roster.get_heroes():
 		var combatant: Combatant = _encounter.get_hero_combatant(hero.peer_id)
 		if combatant == null:
@@ -896,11 +947,51 @@ func _start_encounter(definition: EncounterData) -> bool:
 	return true
 
 
+## Свободный герой в реальном времени вошёл в ауру идущего боя — сервер сразу ставит его в очередь
+## (на ближайшую свободную клетку к его положению). Если сейчас фаза героев — он может ходить в этом
+## же раунде, иначе — в следующем.
+func _check_combat_aura_joins() -> void:
+	if _encounter == null or not _encounter.is_active() or _hero_roster == null or _movement_sim == null:
+		return
+	for hero: KnaveHero in _hero_roster.get_heroes():
+		if hero.hp <= 0:
+			continue
+		if _encounter.get_hero_combatant(hero.peer_id) != null:
+			continue
+		var state: HeroMotionState = _movement_sim.get_hero_state(hero.peer_id)
+		if state == null:
+			continue
+		var cell: Vector2i = GridMetrics.world_to_cell(state.position)
+		if not _encounter.is_cell_in_aura(cell):
+			continue
+		var result: Dictionary = _encounter.join_hero(hero, cell)
+		if not bool(result.get("ok", false)):
+			continue
+		var join_cell: Vector2i = result.get("cell", cell) as Vector2i
+		_movement_sim.place_hero(hero.peer_id, GridMetrics.cell_center(join_cell), float(result.get("yaw", 0.0)))
+		_broadcast_world_snapshot()
+
+
 func _on_encounter_changed() -> void:
 	if _encounter == null:
 		return
+	if _movement_sim != null:
+		# Герои, вышедшие из боя за край ауры, возвращаются в исследование на клетку выхода.
+		var left_heroes: Dictionary = _encounter.take_left_heroes()
+		for peer_key: Variant in left_heroes.keys():
+			var left: Dictionary = left_heroes[peer_key] as Dictionary
+			var left_cell: Vector2i = left.get("cell", Vector2i.ZERO) as Vector2i
+			_movement_sim.place_hero(int(peer_key), GridMetrics.cell_center(left_cell), float(left.get("yaw", 0.0)))
+		if _encounter.status == Encounter.Status.ACTIVE:
+			# Позиции участников боя в исследовании всегда совпадают с их боевыми клетками
+			# (перемещение, толчок, вход в ауру) — 20-Гц снапшот мира остаётся согласованным.
+			for combatant: Combatant in _encounter.get_combatants():
+				if combatant.is_hero():
+					_movement_sim.place_hero(
+						combatant.peer_id, GridMetrics.cell_center(combatant.cell), combatant.yaw
+					)
 	if _encounter.status == Encounter.Status.ENDED:
-		# Возвращаем героев в исследование на их боевые клетки (или фиксируем павших на месте).
+		# Возвращаем участников в исследование на их боевые клетки (или фиксируем павших на месте).
 		if _movement_sim != null and _hero_roster != null:
 			for hero: KnaveHero in _hero_roster.get_heroes():
 				var combatant: Combatant = _encounter.get_hero_combatant(hero.peer_id)

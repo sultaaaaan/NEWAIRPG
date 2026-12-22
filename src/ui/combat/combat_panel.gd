@@ -170,6 +170,9 @@ func _rebuild() -> void:
 		elif outcome == Encounter.OUTCOME_DEFEAT:
 			_title_label.text = "Поражение героев · %s" % display_name
 			_title_label.add_theme_color_override("font_color", COLOR_ERROR)
+		elif outcome == Encounter.OUTCOME_RETREAT:
+			_title_label.text = "Герои отступили · %s" % display_name
+			_title_label.add_theme_color_override("font_color", COLOR_WARN)
 		else:
 			_title_label.text = "Бой окончен · %s" % display_name
 			_title_label.add_theme_color_override("font_color", COLOR_WARN)
@@ -209,6 +212,13 @@ func _rebuild() -> void:
 				COLOR_WARN,
 				12
 			)
+	elif snapshot_status == Encounter.STATUS_ACTIVE and NetSession.get_local_role_string() == SessionService.ROLE_PLAYER:
+		# Игрок вне ауры боя (или вышел из неё за край ауры): его герой ходит в реальном времени.
+		_add_wrapped(
+			"Вы вне боя — ваш герой ходит в реальном времени. Войдите в светящуюся ауру боя, чтобы встать в очередь; если вышли из боя в свой ход — вы свободны.",
+			COLOR_MUTED,
+			13
+		)
 
 	# Противники.
 	_add_section("Противники")
@@ -564,6 +574,8 @@ func _outcome_label(outcome: String) -> String:
 			return "победа героев"
 		Encounter.OUTCOME_DEFEAT:
 			return "поражение героев"
+		Encounter.OUTCOME_RETREAT:
+			return "герои отступили"
 		Encounter.OUTCOME_STALEMATE:
 			return "без победителя"
 		_:
@@ -572,7 +584,7 @@ func _outcome_label(outcome: String) -> String:
 
 func _log_color(kind: String) -> Color:
 	match kind:
-		"attack_hit", "attack_crit", "stunt_success", "spell", "find", "outcome":
+		"attack_hit", "attack_crit", "stunt_success", "spell", "find", "outcome", "join", "leave":
 			return COLOR_TEXT
 		"attack_miss", "stunt_fail", "spell_resist", "skip", "timeout", "turn_end", "initiative":
 			return COLOR_MUTED

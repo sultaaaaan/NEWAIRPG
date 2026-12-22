@@ -20,6 +20,7 @@ func run_all() -> Dictionary:
 	_test_spells()
 	_test_morale_and_outcomes()
 	_test_timer_disconnect_and_guards()
+	_test_combat_aura()
 	return {"checks": checks, "failures": failures}
 
 
@@ -1443,3 +1444,180 @@ func _test_timer_disconnect_and_guards() -> void:
 	encounter_guard.get_combatant("enemy:0").conscious = true
 	encounter_guard.get_combatant("enemy:0").alive = false
 	_check_eq(encounter_guard.request_attack(1, "enemy:0"), "Цель уже мертва", "атака по мёртвой цели отклонена")
+
+
+# --- 10. Аура боя: вход/выход из очереди, исход «отступили», снапшот ---
+
+func _test_combat_aura() -> void:
+	var def: EncounterData = ContentDB.get_encounter("goblin_patrol")
+	var seed_heroes: int = _find_seed([_step(6, 1, _hero_turn)])
+	_check_eq(Encounter.AURA_RADIUS_CELLS, 8, "радиус ауры боя — 8 клеток")
+	_check_eq(Encounter.OUTCOME_RETREAT, "retreat", "исход отступления — retreat")
+	_check(ResourceLoader.exists("res://shaders/combat_aura.gdshader"), "шейдер ауры боя существует")
+
+	# 1. Старт с подмножеством героев (аура): в бою только перечисленные; находка — только участникам.
+	var roster: HeroRoster = _make_roster(4701, {1: "heavy_weapon", 2: "bow", 3: "medium_weapon"})
+	# У hero:1 (участник) нет свободных слотов, у hero:2 (вне ауры) — есть: книга должна уйти участнику hero:3.
+	roster.get_hero(1).inventory.set_capacity(1)
+	roster.get_hero(2).inventory.set_capacity(40)
+	roster.get_hero(3).inventory.set_capacity(40)
+	var seed_init: int = _find_seed([_step(6, 1, _hero_turn), _step(6, 1, _hero_turn), _step(6, 1, _hero_turn)])
+	var positions: Dictionary = {
+		1: GridMetrics.cell_center(Vector2i(-2, 0)),
+		2: GridMetrics.cell_center(Vector2i(2, 0)),
+		3: GridMetrics.cell_center(Vector2i(0, -2)),
+	}
+	var subset: Encounter = Encounter.new()
+	_check_eq(subset.start(def, roster, KnaveDice.new(seed_init), positions, [], [1, 3]), "", "бой стартует с подмножеством героев [1, 3]")
+	_check(subset.is_active(), "бой с подмножеством активен")
+	var subset_snap: Dictionary = subset.get_snapshot()
+	_check_eq((subset_snap["combatants"] as Dictionary).has("hero:1"), true, "участник hero:1 в бою")
+	_check_eq((subset_snap["combatants"] as Dictionary).has("hero:3"), true, "участник hero:3 в бою")
+	_check_eq((subset_snap["combatants"] as Dictionary).has("hero:2"), false, "герой вне ауры hero:2 не в бою")
+	_check(subset.get_hero_combatant(2) == null, "get_hero_combatant(2) пуст")
+	_check((subset_snap["order"] as Array).has("hero:1") and (subset_snap["order"] as Array).has("hero:3"), "order содержит участников")
+	_check(not (subset_snap["order"] as Array).has("hero:2"), "order не содержит героя вне ауры")
+	_check_eq(subset.request_move(2, Vector2i(1, 0)), "Ваш герой не участвует в бою", "герой вне ауры не ходит в очереди")
+	# Книга у места встречи (spellbook_sleep) достаётся только участнику (hero:3), а не свободному hero:2.
+	_check_eq(roster.get_hero(3).inventory.count_item("spellbook_sleep"), 1, "находка-книга достаётся участнику боя hero:3")
+	_check_eq(roster.get_hero(2).inventory.count_item("spellbook_sleep"), 0, "герой вне ауры книгу не получает (даже со свободными слотами)")
+	# Пустой список hero_peers — все герои (обратная совместимость).
+	var all_enc: Encounter = Encounter.new()
+	_check_eq(all_enc.start(def, roster, KnaveDice.new(seed_init), positions), "", "пустой hero_peers — старт со всеми героями")
+	_check(all_enc.get_hero_combatant(2) != null, "при пустом hero_peers hero:2 в бою")
+
+	# 2. Аура: is_cell_in_aura и aura_cells снапшота (противники (0,-6), (-2,-5), (2,-5), герой (-2,0)).
+	var solo_roster: HeroRoster = _make_roster(4702, {1: "heavy_weapon"})
+	var solo: Encounter = Encounter.new()
+	_check_eq(solo.start(def, solo_roster, KnaveDice.new(seed_init), {1: GridMetrics.cell_center(Vector2i(-2, 0))}, [], [1]), "", "одиночный бой для проверки ауры")
+	_check(solo.is_cell_in_aura(Vector2i(0, 2)), "(0, 2) в ауре: 8 клеток от вожака (0, -6)")
+	_check(solo.is_cell_in_aura(Vector2i(9, -4)), "(9, -4) в ауре: 8 клеток от лучника (2, -5)")
+	_check(not solo.is_cell_in_aura(Vector2i(9, -3)), "(9, -3) вне ауры (9 от лучника, 12 от вожака)")
+	_check(not solo.is_cell_in_aura(Vector2i(10, 10)), "(10, 10) вне ауры")
+	_check(solo.is_cell_in_aura(Vector2i(-6, 0)), "(-6, 0) в ауре: 6 от героя (-2, 0)")
+	var solo_snap: Dictionary = solo.get_snapshot()
+	_check_eq(int(solo_snap["aura_radius"]), Encounter.AURA_RADIUS_CELLS, "снапшот: aura_radius = 8")
+	var expected_aura: Dictionary = {}
+	for x: int in range(-ArenaLayout.HALF_EXTENT, ArenaLayout.HALF_EXTENT + 1):
+		for y: int in range(-ArenaLayout.HALF_EXTENT, ArenaLayout.HALF_EXTENT + 1):
+			if solo.is_cell_in_aura(Vector2i(x, y)):
+				expected_aura[Vector2i(x, y)] = true
+	var snap_aura: Array = solo_snap["aura_cells"] as Array
+	_check_eq(snap_aura.size(), expected_aura.size(), "снапшот: aura_cells совпадает с is_cell_in_aura по числу клеток")
+	var aura_all_in_bounds: bool = true
+	var aura_seen: Dictionary = {}
+	for cell_variant: Variant in snap_aura:
+		var aura_cell: Vector2i = cell_variant as Vector2i
+		if not expected_aura.has(aura_cell) or aura_seen.has(aura_cell):
+			aura_all_in_bounds = false
+		aura_seen[aura_cell] = true
+	_check(aura_all_in_bounds, "снапшот: aura_cells — без дублей, только клетки в ауре")
+
+	# 3. Выход из боя за край ауры: без цены; пока герой в ауре — остаётся в бою.
+	var duo_roster: HeroRoster = _make_roster(4703, {1: "heavy_weapon", 2: "bow"})
+	var duo_hp_before: int = duo_roster.get_hero(2).hp
+	var duo: Encounter = Encounter.new()
+	_check_eq(
+		duo.start(
+			def, duo_roster, KnaveDice.new(seed_init),
+			{1: GridMetrics.cell_center(Vector2i(-2, 0)), 2: GridMetrics.cell_center(Vector2i(2, 6))}, [], [1, 2]
+		),
+		"", "бой пары героев для проверки выхода"
+	)
+	_check_eq(duo.round_number, 1, "пара героев: раунд 1")
+	_check_eq(duo.request_move(1, Vector2i(-2, 1)), "", "шаг внутри ауры разрешён")
+	_check(duo.get_hero_combatant(1) != null, "герой остался в бою после шага внутри ауры")
+	# Герой 2 уходит из (2, 6) в (2, 10): это вне ауры всех остальных (герой 1 в (-2, 1), противники у -5/-6).
+	_check_eq(duo.request_move(2, Vector2i(2, 10)), "", "герой 2 уходит за край ауры (4 клетки перемещения)")
+	_check(duo.get_hero_combatant(2) == null, "герой 2 вышел из боя (убран из участников)")
+	_check(not (duo.get_snapshot()["combatants"] as Dictionary).has("hero:2"), "снапшот: hero:2 больше не участник")
+	_check(not (duo.get_snapshot()["order"] as Array).has("hero:2"), "снапшот: hero:2 убран из order")
+	_check(duo.is_active(), "пока герой 1 в строю — бой продолжается")
+	_check_eq(_logs_of_kind(duo.get_snapshot(), "leave").size(), 1, "в логе одна запись leave")
+	_check(str((_logs_of_kind(duo.get_snapshot(), "leave")[0] as Dictionary)["text"]).contains("покидает бой"), "текст записи leave")
+	var left_first: Dictionary = duo.take_left_heroes()
+	_check(left_first.has(2) and not left_first.has(1), "take_left_heroes вернул только вышедшего hero:2")
+	if left_first.has(2):
+		var left_info: Dictionary = left_first[2] as Dictionary
+		_check_eq(left_info.get("cell", Vector2i.ZERO), Vector2i(2, 10), "клетка выхода hero:2 — (2, 10)")
+	_check(duo.take_left_heroes().is_empty(), "повторный take_left_heroes пуст")
+	_check_eq(duo_roster.get_hero(2).hp, duo_hp_before, "вышедший герой не получил урона (выход без цены)")
+	_check_eq(duo.request_move(2, Vector2i(2, 9)), "Ваш герой не участвует в бою", "вышедший герой больше не ходит в очереди")
+	# Герой 1 (в (-2, 1), осталось 7 клеток) уходит в (-2, 8): вне ауры противников (13 до (-2, -5)).
+	_check_eq(duo.request_move(1, Vector2i(-2, 8)), "", "последний герой уходит за край ауры")
+	_check_eq(duo.status, Encounter.Status.ENDED, "без героев в строю бой окончен")
+	_check_eq(duo.outcome, Encounter.OUTCOME_RETREAT, "исход — герои отступили (retreat)")
+	var duo_snap: Dictionary = duo.get_snapshot()
+	_check_eq(str(duo_snap["outcome"]), "retreat", "снапшот: outcome = retreat")
+	_check_eq(str((duo_snap["log"] as Array)[(duo_snap["log"] as Array).size() - 1]["text"]), "Герои отступили.", "последняя запись лога: «Герои отступили.»")
+	_check_eq(_logs_of_kind(duo_snap, "leave").size(), 2, "в логе две записи leave")
+	var left_second: Dictionary = duo.take_left_heroes()
+	_check(left_second.has(1) and not left_second.has(2), "take_left_heroes вернул последнего вышедшего hero:1")
+	_check(not (duo_snap["combatants"] as Dictionary).has("hero:1"), "снапшот: в конце боя нет участников-героев")
+
+	# 4. Выход при живом союзнике в ауре: герой остаётся в бою, если клетка в ауре другого героя.
+	var ally_roster: HeroRoster = _make_roster(4704, {1: "heavy_weapon", 2: "bow"})
+	var ally: Encounter = Encounter.new()
+	_check_eq(
+		ally.start(
+			def, ally_roster, KnaveDice.new(seed_init),
+			{1: GridMetrics.cell_center(Vector2i(-2, 0)), 2: GridMetrics.cell_center(Vector2i(2, 4))}, [], [1, 2]
+		),
+		"", "бой с союзником в ауре"
+	)
+	# (-2, 8) вне ауры противников (13 клеток), но ровно 8 клеток от союзника (2, 4) — герой остаётся в бою.
+	_check_eq(ally.request_move(1, Vector2i(-2, 8)), "", "герой 1 перемещается в (-2, 8) — в ауре союзника")
+	_check(ally.get_hero_combatant(1) != null, "герой 1 остался в бою: клетка в ауре союзника hero:2")
+	_check_eq(ally.request_move(1, Vector2i(-2, 9)), "Не хватает перемещения: нужно 1, осталось 0", "перемещение потрачено (8 клеток)")
+	_check(ally.take_left_heroes().is_empty(), "никто не вышел из боя")
+	_check_eq(ally.status, Encounter.Status.ACTIVE, "бой продолжается")
+
+	# 5. Вход в бой (join_hero): в фазе героев — сразу в очередь и может действовать в этом раунде.
+	var join_roster: HeroRoster = _make_roster(4705, {1: "heavy_weapon", 2: "medium_weapon"})
+	var join_enc: Encounter = Encounter.new()
+	_check_eq(join_enc.start(def, join_roster, KnaveDice.new(seed_init), {1: GridMetrics.cell_center(Vector2i(-2, 0))}, [], [1]), "", "бой для входа hero:2")
+	var idle_join: Dictionary = Encounter.new().join_hero(join_roster.get_hero(2), Vector2i(0, 2))
+	_check_eq(bool(idle_join["ok"]), false, "join_hero вне боя отклонён")
+	_check_eq(str(idle_join["error"]), "Сейчас нет активного боя", "join_hero вне боя: текст ошибки")
+	_check_eq(bool(join_enc.join_hero(join_roster.get_hero(1), Vector2i(-2, 0))["ok"]), false, "повторный вход уже участника отклонён")
+	_check_eq(str(join_enc.join_hero(join_roster.get_hero(1), Vector2i(-2, 0))["error"]), "Герой уже участвует в бою", "join_hero: уже в бою")
+	var joining_hero: KnaveHero = join_roster.get_hero(2)
+	var saved_hp: int = joining_hero.hp
+	joining_hero.hp = 0
+	var downed_join: Dictionary = join_enc.join_hero(joining_hero, Vector2i(0, 2))
+	_check_eq(bool(downed_join["ok"]), false, "герой без сознания не входит в бой")
+	_check_eq(str(downed_join["error"]), "Герой без сознания и не может вступить в бой", "join_hero: без сознания")
+	joining_hero.hp = saved_hp
+	_check_eq(_logs_of_kind(join_enc.get_snapshot(), "join").size(), 0, "неудачные попытки входа не пишутся в лог")
+	# Желаемая клетка занята противником (0, -6) — герой встаёт на ближайшую свободную.
+	var join_res: Dictionary = join_enc.join_hero(joining_hero, Vector2i(0, -6))
+	_check_eq(bool(join_res["ok"]), true, "join_hero в фазе героев разрешён")
+	var join_cell: Vector2i = join_res.get("cell", Vector2i.ZERO) as Vector2i
+	_check(join_cell != Vector2i(0, -6), "занятая клетка (0, -6) заменена ближайшей свободной")
+	_check(ArenaLayout.is_walkable(join_cell), "клетка входа проходима")
+	_check_eq(join_res.get("cell", Vector2i.ZERO), join_enc.get_combatant("hero:2").cell, "клетка join_hero = клетке участника")
+	_check_eq(float(join_res.get("yaw", 0.0)), join_enc.get_combatant("hero:2").yaw, "yaw join_hero = повороту участника")
+	var joiner: Combatant = join_enc.get_hero_combatant(2)
+	_check(joiner != null and not joiner.finished and not joiner.action_used, "вошедший герой не завершил ход и не тратил действие")
+	_check_eq(joiner.movement_left, joiner.effective_speed(), "у вошедшего героя полное перемещение")
+	_check((join_enc.get_snapshot()["order"] as Array).has("hero:2"), "вошедший герой добавлен в order")
+	_check_eq(_logs_of_kind(join_enc.get_snapshot(), "join").size(), 1, "в логе запись join")
+	_check(str((_logs_of_kind(join_enc.get_snapshot(), "join")[0] as Dictionary)["text"]).contains("входит в ауру боя"), "текст записи join")
+	var join_snap: Dictionary = join_enc.get_snapshot()
+	var join_view: Dictionary = (join_snap["combatants"] as Dictionary)["hero:2"] as Dictionary
+	_check_eq(bool(join_view["can_act"]), true, "снапшот: вошедший герой может действовать в этом раунде")
+	var step_target: Vector2i = join_cell + Vector2i(0, 1) if ArenaLayout.is_walkable(join_cell + Vector2i(0, 1)) and join_cell.y < 0 else join_cell + Vector2i(0, -1)
+	_check_eq(join_enc.request_move(2, step_target), "", "вошедший герой может сделать шаг в этом же раунде")
+	_check_eq(join_enc.get_hero_combatant(2).cell, step_target, "вошедший герой переместился")
+	# 6. Вход в фазе противников (синтетическое состояние): ход в следующем раунде.
+	var late_roster: HeroRoster = _make_roster(4706, {1: "heavy_weapon", 2: "medium_weapon"})
+	var late: Encounter = Encounter.new()
+	_check_eq(late.start(def, late_roster, KnaveDice.new(seed_init), {1: GridMetrics.cell_center(Vector2i(-2, 0))}, [], [1]), "", "бой для позднего входа")
+	late.active_side = Combatant.TEAM_ENEMIES
+	var late_res: Dictionary = late.join_hero(late_roster.get_hero(2), Vector2i(0, 2))
+	_check_eq(bool(late_res["ok"]), true, "join_hero в фазе противников разрешён")
+	var late_c: Combatant = late.get_hero_combatant(2)
+	_check(late_c != null and late_c.finished and late_c.action_used and late_c.movement_left == 0, "вошедший в фазе противников ждёт следующего раунда")
+	_check(str((_logs_of_kind(late.get_snapshot(), "join").back() as Dictionary)["text"]).contains("ход в следующем раунде"), "текст join: ход в следующем раунде")
+	late.active_side = Combatant.TEAM_HEROES
+	_check_eq(bool(((late.get_snapshot()["combatants"] as Dictionary)["hero:2"] as Dictionary)["can_act"]), false, "снапшот: вошедший в фазе противников в этом раунде не действует")

@@ -9,11 +9,16 @@ extends Node3D
 ## клик по подсвеченной клетке — перемещение; на время боя свободное движение и предсказание на паузе.
 ## M1.5: GM-консоль — фигурки NPC (патруль/вселение Мастера), заспавненные объекты, пауза симуляции
 ## (индикатор + пауза предсказания), баннер сообщений Мастера, ручное ведение вселённого NPC с камерой-слежением.
+## M1.5+: аура боя — только участники боя ходят по очереди; герои вне ауры двигаются в реальном времени,
+## аура нарисована на земле шейдером (shaders/combat_aura.gdshader), вход в ауру вводит в очередь.
 
 const WORLD_HALF_CELLS: int = ArenaLayout.HALF_EXTENT
 const GROUND_LEVEL: float = 0.0
+const AURA_MARKER_Y: float = 0.012
 const GRID_LINE_Y: float = 0.02
 const TRIGGER_MARKER_Y: float = 0.035
+const MAX_AURA_SOURCES: int = 24
+const COMBAT_AURA_SHADER_PATH: String = "res://shaders/combat_aura.gdshader"
 const CAMERA_HERO_FOCUS_HEIGHT: float = 0.85
 const REMOTE_SMOOTHING: float = 14.0
 const COLOR_NOTICE_NORMAL: Color = Color(0.8, 0.86, 0.95, 1.0)
@@ -49,7 +54,13 @@ var _hero_panel: HeroPanel = null
 var _combat_panel: CombatPanel = null
 var _gm_console: GmConsole = null
 var _trigger_marker: Node3D = null
+var _combat_aura_instance: MeshInstance3D = null
+var _combat_aura_material: ShaderMaterial = null
 var _combat_active: bool = false
+## Участники боя-герои (peer_id -> true) по последнему снапшоту боя.
+var _combatant_peers: Dictionary = {}
+## Локальный герой сейчас в пошаговом бою (в очереди), а не в реальном времени.
+var _local_in_combat: bool = false
 var _resync_after_combat: bool = false
 var _paused_by_gm: bool = false
 var _gm_possessed_id: String = ""
@@ -67,6 +78,7 @@ func _ready() -> void:
 	_build_grid_lines()
 	_build_props()
 	_build_trigger_marker()
+	_build_combat_aura()
 	_configure_camera_bounds()
 	_hero_panel = HeroPanel.new()
 	_hero_panel.name = "HeroPanel"
@@ -128,7 +140,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			_gm_console.toggle_panel()
 			get_viewport().set_input_as_handled()
 		return
-	if _combat_active and event is InputEventMouseButton:
+	if _combat_active and _local_in_combat and event is InputEventMouseButton:
 		var mouse_event: InputEventMouseButton = event
 		if mouse_event.button_index == MOUSE_BUTTON_LEFT and mouse_event.pressed and not _camera_rig.is_free_mode():
 			var cell: Vector2i = _cell_under_screen_point(mouse_event.position)
@@ -267,13 +279,15 @@ func _configure_camera_for_non_player(local_peer_id: int) -> void:
 		_camera_target_peer_id = local_peer_id
 
 
-## Предсказание локального героя активно только в исследовании: не в бою, не на паузе Мастера,
-## не в момент пост-боевой синхронизации и пока герой в сознании (HP > 0).
+## Предсказание локального героя активно в реальном времени: не для участника пошагового боя,
+## не на паузе Мастера, не в момент пост-боевой синхронизации и пока герой в сознании (HP > 0).
+## Герой вне ауры боя продолжает ходить в реальном времени, даже пока другие дерутся.
 func _sync_predictor_with_hero_state() -> void:
 	if _local_predictor == null:
 		return
+	var in_combat: bool = _combat_active and _local_in_combat
 	var should_run: bool = (
-		not _combat_active and not _paused_by_gm and not _resync_after_combat and _local_hero_can_move()
+		not in_combat and not _paused_by_gm and not _resync_after_combat and _local_hero_can_move()
 	)
 	if not should_run:
 		if _local_predictor.is_active():
@@ -305,12 +319,14 @@ func _on_world_state_changed(world_snapshot: Dictionary) -> void:
 		_resync_after_combat = false
 		_resume_after_combat(world_snapshot)
 		return
-	if _combat_active:
-		return
 	var heroes_state: Dictionary = world_snapshot.get("heroes", {})
 	for peer_key: Variant in heroes_state.keys():
 		var peer_id: int = int(peer_key)
 		if not _heroes.has(peer_id):
+			continue
+		# Участники пошагового боя двигаются по снапшоту боя (клетки), а не по 20-Гц снапшоту мира;
+		# свободные герои вне ауры обновляются из снапшота мира как обычно.
+		if _combat_active and _combatant_peers.has(peer_id):
 			continue
 		if _local_predictor != null and _local_predictor.is_active() and peer_id == _local_predictor.peer_id:
 			continue
@@ -576,6 +592,7 @@ func _apply_encounter_snapshot(snapshot: Dictionary) -> void:
 	var combatants: Dictionary = snapshot.get("combatants", {})
 	var order: Array = snapshot.get("order", [])
 	_sync_enemies(combatants, order)
+	var new_combatant_peers: Dictionary = {}
 	for id_variant: Variant in order:
 		var c_variant: Variant = combatants.get(str(id_variant), null)
 		if not (c_variant is Dictionary):
@@ -584,20 +601,37 @@ func _apply_encounter_snapshot(snapshot: Dictionary) -> void:
 		if str(c.get("kind", "")) != Combatant.KIND_HERO:
 			continue
 		var peer_id: int = int(c.get("peer_id", 0))
+		new_combatant_peers[peer_id] = true
 		_remote_targets[peer_id] = {
 			"position": GridMetrics.cell_center(c.get("cell", Vector2i.ZERO) as Vector2i),
 			"yaw": float(c.get("yaw", 0.0)),
 		}
 	if snapshot_status == Encounter.STATUS_ACTIVE:
+		_combatant_peers = new_combatant_peers
+		_update_combat_aura_overlay(snapshot)
 		if not _combat_active:
 			_combat_active = true
 			_resync_after_combat = false
+		var local_in_combat_now: bool = new_combatant_peers.has(NetSession.local_peer_id)
+		if local_in_combat_now:
+			# Герой в очереди боя: предсказание движения в исследовании на паузе, панель героя скрыта.
 			if _local_predictor != null:
 				_local_predictor.set_active(false)
 			if _hero_panel != null:
 				_hero_panel.hide_panel()
+		elif _local_in_combat:
+			# Герой вышел из боя за край ауры, а бой продолжается: вернуть его в реальное время
+			# по первому снапшоту мира (синхронизация позиции + возобновление предсказания).
+			_resync_after_combat = true
+			if _local_predictor != null:
+				_local_predictor.set_active(false)
+		_local_in_combat = local_in_combat_now
+		_sync_predictor_with_hero_state()
 		_refresh_hud(NetSession.snapshot)
 	elif snapshot_status == Encounter.STATUS_ENDED:
+		_combatant_peers.clear()
+		_local_in_combat = false
+		_update_combat_aura_overlay(snapshot)
 		if _combat_active:
 			_combat_active = false
 			_resync_after_combat = true
@@ -605,6 +639,9 @@ func _apply_encounter_snapshot(snapshot: Dictionary) -> void:
 			# Бой закончился в том же тике, что и начался (например, поражение в первом же раунде):
 			# панель героя прячем, чтобы не перекрывала итог и журнал боя.
 			_hero_panel.hide_panel()
+		if _local_predictor != null:
+			_local_predictor.set_active(false)
+		_sync_predictor_with_hero_state()
 		_refresh_hud(NetSession.snapshot)
 
 
@@ -655,9 +692,9 @@ func _sync_enemies(combatants: Dictionary, order: Array) -> void:
 				stale.queue_free()
 
 
-## Клик по клетке во время боя: перемещение, если клетка входит в список достижимых для локального героя.
+## Клик по клетке во время боя: перемещение, если локальный герой в бою и клетка достижима.
 func request_move_click(cell: Vector2i) -> bool:
-	if not _combat_active:
+	if not _combat_active or not _local_in_combat:
 		return false
 	var snapshot: Dictionary = NetSession.latest_encounter
 	if str(snapshot.get("status", "")) != Encounter.STATUS_ACTIVE:
@@ -719,6 +756,67 @@ func _build_trigger_marker() -> void:
 		_trigger_marker.add_child(instance)
 
 
+## Аура боя на земле: плоскость на всю арену с шейдером, рисующим заливку/сетку/пульсирующую кромку
+## зоны вокруг бойцов. Видима всем участникам, пока бой активен; обновляется из снапшота боя.
+func _build_combat_aura() -> void:
+	var side: float = float(WORLD_HALF_CELLS * 2 + 1) * GridMetrics.CELL_METERS
+	var plane: PlaneMesh = PlaneMesh.new()
+	plane.size = Vector2(side, side)
+	var shader: Shader = load(COMBAT_AURA_SHADER_PATH) as Shader
+	if shader == null:
+		push_warning("WorldScene: шейдер ауры боя не найден: %s" % COMBAT_AURA_SHADER_PATH)
+		return
+	_combat_aura_material = ShaderMaterial.new()
+	_combat_aura_material.shader = shader
+	_combat_aura_material.set_shader_parameter("cell_size", GridMetrics.CELL_METERS)
+	_combat_aura_material.set_shader_parameter("aura_radius", Encounter.AURA_RADIUS_CELLS)
+	_combat_aura_material.set_shader_parameter("source_count", 0)
+	_combat_aura_material.set_shader_parameter("sources", _aura_padded_sources([]))
+	plane.material = _combat_aura_material
+	_combat_aura_instance = MeshInstance3D.new()
+	_combat_aura_instance.name = "CombatAura"
+	_combat_aura_instance.mesh = plane
+	_combat_aura_instance.position = Vector3(0.0, AURA_MARKER_Y, 0.0)
+	_combat_aura_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_combat_aura_instance.visible = false
+	add_child(_combat_aura_instance)
+
+
+func _aura_padded_sources(sources: Array[Vector3]) -> PackedVector3Array:
+	var padded: PackedVector3Array = PackedVector3Array()
+	for source: Vector3 in sources:
+		padded.append(source)
+	while padded.size() < MAX_AURA_SOURCES:
+		padded.append(Vector3(9999.0, 9999.0, 0.0))
+	return padded
+
+
+## Обновить визуал ауры по снапшоту боя: источники — клетки всех бойцов в строю (жив, в сознании, не сбежал).
+func _update_combat_aura_overlay(snapshot: Dictionary) -> void:
+	if _combat_aura_instance == null or _combat_aura_material == null:
+		return
+	var snapshot_status: String = str(snapshot.get("status", Encounter.STATUS_IDLE))
+	if snapshot_status != Encounter.STATUS_ACTIVE:
+		_combat_aura_instance.visible = false
+		return
+	var combatants: Dictionary = snapshot.get("combatants", {}) as Dictionary
+	var sources: Array[Vector3] = []
+	for id_variant: Variant in snapshot.get("order", []) as Array:
+		var c: Dictionary = combatants.get(str(id_variant), {}) as Dictionary
+		if c.is_empty():
+			continue
+		if not bool(c.get("alive", true)) or not bool(c.get("conscious", true)) or bool(c.get("fled", false)):
+			continue
+		var cell: Vector2i = c.get("cell", Vector2i.ZERO) as Vector2i
+		sources.append(Vector3(float(cell.x), float(cell.y), 0.0))
+		if sources.size() >= MAX_AURA_SOURCES:
+			break
+	_combat_aura_material.set_shader_parameter("sources", _aura_padded_sources(sources))
+	_combat_aura_material.set_shader_parameter("source_count", sources.size())
+	_combat_aura_material.set_shader_parameter("aura_radius", int(snapshot.get("aura_radius", Encounter.AURA_RADIUS_CELLS)))
+	_combat_aura_instance.visible = not sources.is_empty()
+
+
 ## --- HUD ---
 
 func _refresh_hud(current_snapshot: Dictionary) -> void:
@@ -736,8 +834,12 @@ func _refresh_hud(current_snapshot: Dictionary) -> void:
 		_pause_label.visible = _paused_by_gm
 	if _combat_active:
 		var encounter_name: String = str(NetSession.latest_encounter.get("display_name", "Бой"))
-		_notice_label.text = "Бой: %s. Панель боя справа: атака, трюки, заклинания и завершение хода." % encounter_name
-		_help_label.text = "Бой: клик по подсвеченной клетке — перемещение · кнопки действий — на панели справа · C — панель героя (экипировка)"
+		if local_role == SessionService.ROLE_PLAYER and not _local_in_combat:
+			_notice_label.text = "Бой: %s. Вы вне ауры боя — ходите в реальном времени; войдите в светящуюся зону, чтобы встать в очередь." % encounter_name
+			_help_label.text = "WASD — движение · Tab — Follow / Free · колесо — зум · C — панель героя"
+		else:
+			_notice_label.text = "Бой: %s. Панель боя справа: атака, трюки, заклинания и завершение хода." % encounter_name
+			_help_label.text = "Бой: клик по подсвеченной клетке — перемещение · кнопки действий — на панели справа · C — панель героя (экипировка)"
 		if local_role == SessionService.ROLE_GM:
 			_help_label.text = "Мастер в бою: G — консоль (арбитр Knave, журнал бросков) · свободная камера: СКМ + мышь · колесо — зум"
 	elif local_role == SessionService.ROLE_PLAYER:

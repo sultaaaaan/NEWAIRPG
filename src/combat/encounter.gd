@@ -30,7 +30,14 @@ const STATUS_ENDED: String = "ended"
 
 const OUTCOME_VICTORY: String = "victory"
 const OUTCOME_DEFEAT: String = "defeat"
+## Герои отступили: все сознательные герои вышли из боя за край ауры (см. AURA_RADIUS_CELLS).
+const OUTCOME_RETREAT: String = "retreat"
 const OUTCOME_STALEMATE: String = "stalemate"
+
+## Радиус «ауры боя» в клетках (1 клетка = 5 футов; 8 клеток = 40 футов).
+## Аура — объединение кругов радиуса AURA_RADIUS_CELLS (манхэттен) вокруг каждого бойца в строю:
+## герой вне боя, вошедший в ауру, встаёт в очередь; участник боя, вышедший за край ауры, выходит из боя.
+const AURA_RADIUS_CELLS: int = 8
 
 const STUNT_PRONE: String = "prone"
 const STUNT_DISARM: String = "disarm"
@@ -98,18 +105,24 @@ var _rolls: Array[Dictionary] = []
 var _total_enemies: int = 0
 var _morale_half_triggered: bool = false
 var _leader_death_checked: bool = false
+## Герои, вышедшие из боя за край ауры: peer_id -> клетка выхода (забирает NetSession, чтобы вернуть героя в исследование).
+var _left_heroes: Dictionary = {}
+## Был ли хотя бы один герой, вышедший из боя за край ауры (тогда при отсутствии героев в строю исход — «отступили»).
+var _retreated: bool = false
 
 
 # --- Запуск ---
 
 ## Начать встречу. hero_positions: peer_id -> Vector3 (мировая позиция героя в исследовании).
+## hero_peers — кто из героев участвует (пусто — все герои ростера; иначе только перечисленные).
 ## Возвращает "" при успехе или текст ошибки.
 func start(
 	definition: EncounterData,
 	roster: HeroRoster,
 	dice: KnaveDice,
 	hero_positions: Dictionary = {},
-	extra_blocked: Array[Vector2i] = []
+	extra_blocked: Array[Vector2i] = [],
+	hero_peers: Array[int] = []
 ) -> String:
 	if definition == null:
 		return "Встреча не найдена"
@@ -143,8 +156,10 @@ func start(
 		_combatants[enemy.id] = enemy
 		_order.append(enemy.id)
 		_total_enemies += 1
-	# Герои (в порядке ростера = по слотам).
+	# Герои (в порядке ростера = по слотам); при hero_peers непустом — только перечисленные (аура боя).
 	for hero: KnaveHero in roster.get_heroes():
+		if not hero_peers.is_empty() and not hero_peers.has(hero.peer_id):
+			continue
 		var desired_cell: Vector2i = HeroSpawnLayout.SPAWN_CELLS[clampi(hero.slot - 1, 0, HeroSpawnLayout.SPAWN_CELLS.size() - 1)]
 		if hero_positions.has(hero.peer_id):
 			var world_position: Variant = hero_positions[hero.peer_id]
@@ -196,6 +211,8 @@ func _reset_state() -> void:
 	_total_enemies = 0
 	_morale_half_triggered = false
 	_leader_death_checked = false
+	_left_heroes.clear()
+	_retreated = false
 
 
 func is_active() -> bool:
@@ -208,6 +225,122 @@ func get_combatant(combatant_id: String) -> Combatant:
 
 func get_hero_combatant(peer_id: int) -> Combatant:
 	return _combatants.get("hero:%d" % peer_id) as Combatant
+
+
+## Все участники боя в порядке _order (копия массива).
+func get_combatants() -> Array[Combatant]:
+	var result: Array[Combatant] = []
+	for c_id: String in _order:
+		result.append(_combatants[c_id] as Combatant)
+	return result
+
+
+## --- Аура боя (радиус AURA_RADIUS_CELLS вокруг каждого бойца в строю) ---
+
+## Участник в строю: жив, в сознании и не сбежал. Только вокруг таких бойцов строится аура.
+func _is_standing(c: Combatant) -> bool:
+	return c != null and c.alive and c.conscious and not c.fled
+
+
+## Входит ли клетка в ауру боя (объединение кругов радиуса AURA_RADIUS_CELLS вокруг бойцов в строю).
+func is_cell_in_aura(cell: Vector2i) -> bool:
+	return _is_cell_in_aura_of_others(cell, "")
+
+
+## То же, но без учёта бойца exclude_id (для выхода героя за край ауры: остальные бойцы ещё держат ауру?).
+func _is_cell_in_aura_of_others(cell: Vector2i, exclude_id: String) -> bool:
+	for c_variant: Variant in _combatants.values():
+		var c: Combatant = c_variant as Combatant
+		if c.id == exclude_id or not _is_standing(c):
+			continue
+		if CombatGrid.distance(cell, c.cell) <= AURA_RADIUS_CELLS:
+			return true
+	return false
+
+
+## Все клетки арены, входящие в ауру боя (для визуализации зоны на земле).
+func aura_cells() -> Array[Vector2i]:
+	var cells: Array[Vector2i] = []
+	var seen: Dictionary = {}
+	var radius: int = AURA_RADIUS_CELLS
+	for c_variant: Variant in _combatants.values():
+		var c: Combatant = c_variant as Combatant
+		if not _is_standing(c):
+			continue
+		for dx: int in range(-radius, radius + 1):
+			var rest: int = radius - absi(dx)
+			for dy: int in range(-rest, rest + 1):
+				var cell: Vector2i = c.cell + Vector2i(dx, dy)
+				if seen.has(cell) or not ArenaLayout.is_in_bounds(cell):
+					continue
+				seen[cell] = true
+				cells.append(cell)
+	cells.sort_custom(
+		func(left: Vector2i, right: Vector2i) -> bool:
+			if left.y != right.y:
+				return left.y < right.y
+			return left.x < right.x
+	)
+	return cells
+
+
+## Ввести в идущий бой героя, вошедшего в ауру: ближайшая свободная клетка к desired_cell.
+## Если сейчас фаза героев — герой может действовать в этом же раунде; иначе ход в следующем раунде.
+## Возвращает {ok, error, cell, yaw, combatant}.
+func join_hero(hero: KnaveHero, desired_cell: Vector2i) -> Dictionary:
+	if status != Status.ACTIVE:
+		return {"ok": false, "error": "Сейчас нет активного боя", "cell": desired_cell, "yaw": 0.0, "combatant": null}
+	if hero == null:
+		return {"ok": false, "error": "Герой не найден", "cell": desired_cell, "yaw": 0.0, "combatant": null}
+	var existing: Combatant = get_hero_combatant(hero.peer_id)
+	if existing != null:
+		return {"ok": false, "error": "Герой уже участвует в бою", "cell": existing.cell, "yaw": existing.yaw, "combatant": existing}
+	if hero.hp <= 0:
+		return {"ok": false, "error": "Герой без сознания и не может вступить в бой", "cell": desired_cell, "yaw": 0.0, "combatant": null}
+	var blocked: Dictionary = _blocked_cells("")
+	var cell: Vector2i = CombatGrid.nearest_free_cell(desired_cell, blocked)
+	if not CombatGrid.is_free(cell, blocked):
+		return {"ok": false, "error": "На арене нет свободной клетки для входа в бой", "cell": desired_cell, "yaw": 0.0, "combatant": null}
+	var c: Combatant = _make_hero(hero, cell)
+	var can_act_now: bool = active_side == Combatant.TEAM_HEROES
+	c.finished = not can_act_now
+	c.action_used = not can_act_now
+	c.movement_left = c.effective_speed() if can_act_now else 0
+	_combatants[c.id] = c
+	_order.append(c.id)
+	var opponent: Combatant = _nearest_opponent(c)
+	if opponent != null:
+		_face_towards(c, opponent.cell)
+	_log_add(
+		"join",
+		"%s входит в ауру боя и встаёт в очередь (клетка (%d, %d))%s." % [
+			c.display_name, cell.x, cell.y, "" if can_act_now else " — ход в следующем раунде"
+		],
+		c.id
+	)
+	changed.emit()
+	return {"ok": true, "error": "", "cell": cell, "yaw": c.yaw, "combatant": c}
+
+
+## Забрать героев, вышедших из боя за край ауры: peer_id -> {cell: Vector2i, yaw: float}.
+## Сбрасывает накопленный список (сервер возвращает этих героев в исследование).
+func take_left_heroes() -> Dictionary:
+	var result: Dictionary = _left_heroes.duplicate(true)
+	_left_heroes.clear()
+	return result
+
+
+## Выход героя из боя за край ауры: без цены и без атак, герой возвращается в исследование.
+## Если в строю не осталось сознательных героев — бой заканчивается исходом «герои отступили».
+func _leave_encounter(c: Combatant) -> void:
+	_log_add("leave", "%s выходит за край ауры и покидает бой." % c.display_name, c.id)
+	_left_heroes[c.peer_id] = {"cell": c.cell, "yaw": c.yaw}
+	_retreated = true
+	_combatants.erase(c.id)
+	_order.erase(c.id)
+	_check_end_conditions()
+	if status == Status.ACTIVE:
+		_advance_if_heroes_done()
 
 
 ## --- Публичные намерения героев (вызываются только сервером) ---
@@ -254,6 +387,9 @@ func request_move(peer_id: int, to: Vector2i) -> String:
 		"%s перемещается в клетку (%d, %d)%s." % [c.display_name, to.x, to.y, " и встаёт с земли" if stood_up else ""],
 		c.id
 	)
+	# Аура боя: если герой в свой ход вышел за её край (вне ауры всех остальных бойцов) — он свободен.
+	if not _is_cell_in_aura_of_others(to, c.id):
+		_leave_encounter(c)
 	changed.emit()
 	return ""
 
@@ -740,6 +876,8 @@ func get_snapshot() -> Dictionary:
 		"turn_time_limit": TURN_TIME_LIMIT,
 		"half_extent": ArenaLayout.HALF_EXTENT,
 		"blocked_cells": blocked_out,
+		"aura_radius": AURA_RADIUS_CELLS,
+		"aura_cells": aura_cells(),
 		"order": _order.duplicate(),
 		"combatants": combatants_out,
 		"log": log_out,
@@ -891,21 +1029,23 @@ func _grant_found_spellbook(book_id: String) -> void:
 	var item: ItemData = ContentDB.get_item(book_id)
 	if item == null or not item.is_spellbook():
 		return
-	# Сначала сознательные герои, затем остальные — в порядке ростера.
+	# Сначала сознательные герои, затем остальные — в порядке ростера; только участники боя (аура боя).
 	var heroes: Array[KnaveHero] = _roster.get_heroes()
 	for pass_index: int in range(2):
 		for hero: KnaveHero in heroes:
+			var c: Combatant = get_hero_combatant(hero.peer_id)
+			if c == null:
+				continue
 			if pass_index == 0 and hero.hp <= 0:
 				continue
 			if hero.inventory.count_item(book_id) > 0:
 				continue
 			var entry: InventoryEntry = hero.inventory.add_item(item)
 			if entry != null:
-				var c: Combatant = get_hero_combatant(hero.peer_id)
 				_log_add(
 					"find",
 					"Партия находит «%s» — книга достаётся %s (1 слот, в рюкзаке; чтобы колдовать, возьмите её в обе руки)." % [item.display_name, hero.display_name],
-					c.id if c != null else ""
+					c.id
 				)
 				return
 	_log_add("find_skip", "Находка «%s» остаётся лежать: нет героя со свободным слотом (или такая книга уже есть)." % item.display_name)
@@ -1474,7 +1614,8 @@ func _check_end_conditions() -> void:
 	if not enemies_standing:
 		_end_encounter(OUTCOME_VICTORY)
 	elif not heroes_standing:
-		_end_encounter(OUTCOME_DEFEAT)
+		# Если герои вышли из боя за край ауры — они отступили, а не потерпели поражение.
+		_end_encounter(OUTCOME_RETREAT if _retreated else OUTCOME_DEFEAT)
 
 
 func _end_encounter(outcome_value: String) -> void:
@@ -1491,6 +1632,8 @@ func _end_encounter(outcome_value: String) -> void:
 		text = "Победа героев!"
 	elif outcome_value == OUTCOME_DEFEAT:
 		text = "Поражение героев."
+	elif outcome_value == OUTCOME_RETREAT:
+		text = "Герои отступили."
 	elif outcome_value == OUTCOME_STALEMATE:
 		text = "Бой окончен без победителя."
 	_log_add("outcome", text)
