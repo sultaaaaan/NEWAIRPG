@@ -1487,8 +1487,17 @@ func _test_net_session_combat() -> void:
 		_check(_bus_paused, "симуляция мира на паузе во время боя")
 		var snap: Dictionary = NetSession.latest_encounter
 		_check_eq(str(snap.get("status", "")), "active", "снапшот боя активен")
-		_check_eq(str(snap.get("active_side", "")), "heroes", "после авто-разрешения раунда ходят герои")
+		_check_eq((snap.get("turn_order", []) as Array).size(), 4, "порядок ходов раунда включает героя и трёх противников")
 		_check(not NetSession.start_encounter("goblin_patrol"), "повторный старт боя во время боя отклонён")
+		# Ходы противников идут в реальном времени; для теста ускоряем их темп и ждём очередь героя.
+		var encounter_obj: Variant = NetSession.get("_encounter")
+		if encounter_obj != null:
+			encounter_obj.call("set_pacing_scale", 0.05)
+		_check(await _wait_net_hero_turn(), "очередь хода дошла до героя")
+		snap = NetSession.latest_encounter
+		_check_eq(str(snap.get("active_combatant_id", "")), "hero:1", "снапшот: активный участник — герой")
+		_check_eq(str(snap.get("active_side", "")), "heroes", "снапшот: активная сторона — герои")
+		_check_eq(str(snap.get("status", "")), "active", "бой ещё активен к ходу героя")
 		var hero_c: Dictionary = (snap["combatants"] as Dictionary)["hero:1"] as Dictionary
 		var combat_cell: Vector2i = hero_c["cell"] as Vector2i
 		_check_eq(combat_cell, Vector2i(-2, 0), "герой встал на боевую клетку своего спавна")
@@ -1550,12 +1559,16 @@ func _test_net_session_combat() -> void:
 		NetSession.hero_item_action("stow", spell_uid)
 		_check(_net_error_events > errors_before, "после действия экипировку менять нельзя")
 		_check_eq(_net_last_error, "После действия экипировку менять нельзя", "текст ошибки смены экипировки после действия")
-		# --- Завершение хода: сервер сам докручивает раунд до фазы героев (или до конца боя).
+		# --- Завершение хода: ход переходит противникам (в реальном времени), затем новый раунд и снова ход героя.
+		var round_before_end: int = int(snap.get("round", 0))
 		NetSession.combat_end_turn()
 		snap = NetSession.latest_encounter
-		_check(int(snap.get("round", 0)) >= 2, "после конца хода раунд сменился")
+		_check_eq(str(snap.get("active_side", "")), "enemies", "после конца хода героя очередь у противника")
+		_check(await _wait_net_hero_turn(), "после ходов противников очередь снова дошла до героя")
+		snap = NetSession.latest_encounter
+		_check(int(snap.get("round", 0)) >= round_before_end + 1, "после хода героя и ходов противников начинается новый раунд")
 		if str(snap.get("status", "")) == "active":
-			_check_eq(str(snap.get("active_side", "")), "heroes", "новый раунд снова начинается с фазы героев")
+			_check_eq(str(snap.get("active_combatant_id", "")), "hero:1", "в новом раунде снова ходит герой")
 			NetSession.hero_item_action("stow", spell_uid)
 			NetSession.hero_item_action("hold", weapon_uid)
 			snap = NetSession.latest_encounter
@@ -1573,11 +1586,14 @@ func _test_net_session_combat() -> void:
 			_check(_net_error_events > errors_before, "атака после второго перемещения отклонена")
 			_check_eq(_net_last_error, "Действие уже использовано", "текст ошибки: действие уже использовано")
 			NetSession.combat_end_turn()
-		# --- Доводим бой до исхода: герой пропускает ходы, противники действуют сами (ИИ + мораль).
+		# --- Доводим бой до исхода: герой пропускает ходы, противники действуют сами (ИИ + мораль)
+		#     в реальном времени — ждём физические кадры, пока бой не завершится.
 		var guard: int = 0
-		while str(NetSession.latest_encounter.get("status", "")) == "active" and guard < 80:
+		while str(NetSession.latest_encounter.get("status", "")) == "active" and guard < 8000:
 			guard += 1
-			NetSession.combat_end_turn()
+			if str(NetSession.latest_encounter.get("active_combatant_id", "")) == "hero:1":
+				NetSession.combat_end_turn()
+			await get_tree().physics_frame
 		snap = NetSession.latest_encounter
 		_check_eq(str(snap.get("status", "")), "ended", "бой доходит до исхода за конечное число раундов")
 		_check([Encounter.OUTCOME_VICTORY, Encounter.OUTCOME_DEFEAT].has(str(snap.get("outcome", ""))), "исход боя — победа или поражение героев")
@@ -1660,6 +1676,18 @@ func _test_net_session_combat() -> void:
 			_check((trig_world.get("p", Vector3.ZERO) as Vector3).is_equal_approx(GridMetrics.cell_center(trig_cell)), "при автостарте герой переставлен в центр боевой клетки")
 		NetSession.leave_session("тест триггера завершён")
 		_check_eq(NetSession.mode, NetSession.Mode.NONE, "тест триггера: после выхода режим NONE")
+
+
+## Дождаться очереди хода героя hero:1 в бою NetSession (или конца боя): ходы противников идут в реальном времени.
+func _wait_net_hero_turn(max_frames: int = 1500) -> bool:
+	for _frame: int in range(max_frames):
+		var snap: Dictionary = NetSession.latest_encounter
+		if str(snap.get("status", "")) != "active":
+			return true
+		if str(snap.get("active_combatant_id", "")) == "hero:1":
+			return true
+		await get_tree().physics_frame
+	return str(NetSession.latest_encounter.get("active_combatant_id", "")) == "hero:1"
 
 	NetSession.state_changed.disconnect(_on_net_state_changed)
 	NetSession.session_started.disconnect(_on_net_session_started)

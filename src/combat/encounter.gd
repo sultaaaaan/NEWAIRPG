@@ -74,9 +74,21 @@ const SPELLS: Dictionary = {
 }
 
 const WARD_BONUS: int = 2
-## Таймер фазы героев (сетевое дополнение): по истечении сервер завершает ход первого незавершённого героя.
+## Таймер хода героя (сетевое дополнение): по истечении сервер сам завершает ход активного героя.
 const TURN_TIME_LIMIT: float = 60.0
 const MAX_ROUNDS_PER_ADVANCE: int = 500
+
+## --- Реальное время ходов противников (M1.5+) ---
+## Ход противника сервер исполняет во времени (Encounter.step), чтобы клиенты видели,
+## как противник идёт по клеткам, целится и бьёт, а не телепортировался и не убивал мгновенно.
+## Пауза в начале хода (осмотреться/выбрать цель).
+const ENEMY_THINK_DELAY: float = 0.35
+## Секунд на одну клетку шага противника.
+const ENEMY_MOVE_STEP_DELAY: float = 0.35
+## Пауза-замах перед ударом.
+const ENEMY_WINDUP_DELAY: float = 0.4
+## Пауза после удара/промаха перед передачей хода.
+const ENEMY_RECOVER_DELAY: float = 0.5
 const MAX_LOG_STORED: int = 240
 const MAX_LOG_SNAPSHOT: int = 80
 const MAX_ROLLS_SNAPSHOT: int = 80
@@ -109,6 +121,24 @@ var _leader_death_checked: bool = false
 var _left_heroes: Dictionary = {}
 ## Был ли хотя бы один герой, вышедший из боя за край ауры (тогда при отсутствии героев в строю исход — «отступили»).
 var _retreated: bool = false
+
+## --- Порядок ходов (индивидуальная инициатива, M1.5+) ---
+## Порядок ходов текущего раунда (id участников); пересобирается в начале каждого раунда.
+var _turn_order: Array[String] = []
+## Индекс активного участника в _turn_order; -1 — раунд ещё не начал ходы.
+var _turn_index: int = -1
+## Броски инициативы этого раунда: id участника -> d6.
+var _initiative_values: Dictionary = {}
+## Тестовый/отладочный шов: непустой список задаёт порядок ходов раунда вместо бросков d6
+## (инициатива при этом не бросается). Пустой — обычные броски d6 каждым участником.
+var turn_order_override: Array[String] = []
+## Множитель длительности хода противника (1.0 — обычный темп; тесты/E2E могут ускорить).
+var pacing_scale: float = 1.0
+## Машина состояний хода противника: "" | "think" | "move" | "windup" | "recover".
+var _enemy_phase: String = ""
+var _enemy_timer: float = 0.0
+var _enemy_target_id: String = ""
+var _enemy_move_path: Array[Vector2i] = []
 
 
 # --- Запуск ---
@@ -187,7 +217,8 @@ func start(
 		_grant_found_spellbook(book_id)
 
 	_log_add("start", "Бой «%s»: героев %d, противников %d." % [display_name, _count_team(Combatant.TEAM_HEROES), _total_enemies], "", "")
-	_advance_to_next_round()
+	_begin_round()
+	_advance_turn()
 	return ""
 
 
@@ -213,6 +244,13 @@ func _reset_state() -> void:
 	_leader_death_checked = false
 	_left_heroes.clear()
 	_retreated = false
+	_turn_order.clear()
+	_turn_index = -1
+	_initiative_values.clear()
+	_enemy_phase = ""
+	_enemy_timer = 0.0
+	_enemy_target_id = ""
+	_enemy_move_path.clear()
 
 
 func is_active() -> bool:
@@ -285,7 +323,7 @@ func aura_cells() -> Array[Vector2i]:
 
 
 ## Ввести в идущий бой героя, вошедшего в ауру: ближайшая свободная клетка к desired_cell.
-## Если сейчас фаза героев — герой может действовать в этом же раунде; иначе ход в следующем раунде.
+## Герой встаёт в очередь ходов сразу после текущего активного участника и успевает сходить в этом же раунде.
 ## Возвращает {ok, error, cell, yaw, combatant}.
 func join_hero(hero: KnaveHero, desired_cell: Vector2i) -> Dictionary:
 	if status != Status.ACTIVE:
@@ -302,20 +340,22 @@ func join_hero(hero: KnaveHero, desired_cell: Vector2i) -> Dictionary:
 	if not CombatGrid.is_free(cell, blocked):
 		return {"ok": false, "error": "На арене нет свободной клетки для входа в бой", "cell": desired_cell, "yaw": 0.0, "combatant": null}
 	var c: Combatant = _make_hero(hero, cell)
-	var can_act_now: bool = active_side == Combatant.TEAM_HEROES
-	c.finished = not can_act_now
-	c.action_used = not can_act_now
-	c.movement_left = c.effective_speed() if can_act_now else 0
+	c.finished = false
+	c.action_used = false
+	c.movement_left = c.effective_speed()
 	_combatants[c.id] = c
 	_order.append(c.id)
+	# В очередь ходов — сразу после текущего активного участника: герой успеет сходить в этом же раунде.
+	var insert_at: int = _turn_order.size()
+	if _turn_index >= 0:
+		insert_at = clampi(_turn_index + 1, 0, _turn_order.size())
+	_turn_order.insert(insert_at, c.id)
 	var opponent: Combatant = _nearest_opponent(c)
 	if opponent != null:
 		_face_towards(c, opponent.cell)
 	_log_add(
 		"join",
-		"%s входит в ауру боя и встаёт в очередь (клетка (%d, %d))%s." % [
-			c.display_name, cell.x, cell.y, "" if can_act_now else " — ход в следующем раунде"
-		],
+		"%s входит в ауру боя и встаёт в очередь ходов (клетка (%d, %d))." % [c.display_name, cell.x, cell.y],
 		c.id
 	)
 	changed.emit()
@@ -336,11 +376,17 @@ func _leave_encounter(c: Combatant) -> void:
 	_log_add("leave", "%s выходит за край ауры и покидает бой." % c.display_name, c.id)
 	_left_heroes[c.peer_id] = {"cell": c.cell, "yaw": c.yaw}
 	_retreated = true
+	var was_active: bool = _active_combatant_id() == c.id
 	_combatants.erase(c.id)
 	_order.erase(c.id)
+	var idx: int = _turn_order.find(c.id)
+	if idx >= 0:
+		_turn_order.remove_at(idx)
+		if idx <= _turn_index:
+			_turn_index -= 1
 	_check_end_conditions()
-	if status == Status.ACTIVE:
-		_advance_if_heroes_done()
+	if status == Status.ACTIVE and was_active:
+		_advance_turn()
 
 
 ## --- Публичные намерения героев (вызываются только сервером) ---
@@ -600,7 +646,8 @@ func request_cast(peer_id: int, spell_uid: int, target_id: String) -> String:
 				return "Ускорение уже действует на эту цель"
 			c.action_used = true
 			t.hasted = true
-			if t.team == active_side and not t.finished:
+			# Ускоренный герой, ещё не завершивший ход в этом раунде, сразу получает добавку перемещения.
+			if t.is_hero() and not t.is_out() and not t.finished:
 				t.movement_left += t.speed_cells
 			_log_add(
 				"spell",
@@ -626,7 +673,7 @@ func request_end_turn(peer_id: int) -> String:
 	c.arbiter_combo = false
 	c.arbiter_free_stunt = false
 	_log_add("turn_end", "%s завершает ход." % c.display_name, c.id)
-	_advance_if_heroes_done()
+	_advance_turn()
 	changed.emit()
 	return ""
 
@@ -796,24 +843,47 @@ func gm_add_log(kind: String, text: String, roll: Dictionary = {}) -> void:
 	changed.emit()
 
 
-## --- Таймер хода ---
+## --- Время боя: таймер хода героя и пошаговое исполнение ходов противников (M1.5+) ---
 
+## Вызывается сервером каждый физический тик (60 Гц), пока бой активен и нет общей паузы Мастера.
+## Если ходит герой — тикает таймер его хода (60 с, по истечении ход завершается автоматически).
+## Если ходит противник — продвигается его машина состояний: пауза → шаги по клеткам → замах → удар → пауза.
+## Каждое действие противника (шаг, удар) испускает changed, чтобы клиенты видели ход в реальном времени.
 func step(delta: float) -> void:
-	if status != Status.ACTIVE or active_side != Combatant.TEAM_HEROES or delta <= 0.0:
+	if status != Status.ACTIVE or delta <= 0.0:
 		return
-	turn_time_left = maxf(0.0, turn_time_left - delta)
-	if turn_time_left > 0.0:
-		return
-	var c: Combatant = _first_unfinished_hero()
+	var c: Combatant = get_active_combatant()
 	if c == null:
 		return
-	c.finished = true
-	c.action_used = true
-	c.movement_left = 0
-	_log_add("timeout", "Время хода истекло — %s пропускает оставшиеся действия." % c.display_name, c.id)
-	_advance_if_heroes_done()
-	turn_time_left = TURN_TIME_LIMIT if status == Status.ACTIVE and active_side == Combatant.TEAM_HEROES else 0.0
-	changed.emit()
+	if c.is_hero():
+		turn_time_left = maxf(0.0, turn_time_left - delta)
+		if turn_time_left > 0.0:
+			return
+		if c.conscious and c.alive and not c.fled and not c.finished:
+			c.finished = true
+			c.action_used = true
+			c.movement_left = 0
+			_log_add("timeout", "Время хода истекло — %s пропускает оставшиеся действия." % c.display_name, c.id)
+		_advance_turn()
+		changed.emit()
+		return
+	var remaining: float = delta
+	var guard: int = 0
+	while status == Status.ACTIVE and remaining > 0.0 and guard < 1000:
+		guard += 1
+		var enemy: Combatant = get_active_combatant()
+		if enemy == null or not enemy.is_enemy():
+			break
+		if _enemy_timer > remaining:
+			_enemy_timer -= remaining
+			remaining = 0.0
+			break
+		remaining -= _enemy_timer
+		_enemy_timer = 0.0
+		_enemy_tick(enemy)
+		changed.emit()
+	# После паузы/удара, если ход перешёл следующему противнику, его таймер уже запущен в _advance_turn.
+	# (Если remaining == 0 — просто ждём следующего тика.)
 
 
 ## --- Отключение игрока ---
@@ -824,13 +894,14 @@ func handle_peer_disconnected(peer_id: int) -> bool:
 	var c: Combatant = get_hero_combatant(peer_id)
 	if c == null or c.fled:
 		return false
+	var was_active: bool = _active_combatant_id() == c.id
 	c.fled = true
 	c.finished = true
 	c.movement_left = 0
 	_log_add("fled", "%s покидает бой (игрок отключился)." % c.display_name, c.id)
 	_check_end_conditions()
-	if status == Status.ACTIVE and active_side == Combatant.TEAM_HEROES:
-		_advance_if_heroes_done()
+	if status == Status.ACTIVE and was_active:
+		_advance_turn()
 	changed.emit()
 	return true
 
@@ -872,6 +943,8 @@ func get_snapshot() -> Dictionary:
 		"round": round_number,
 		"initiative_roll": initiative_roll,
 		"active_side": active_side,
+		"active_combatant_id": _active_combatant_id(),
+		"turn_order": _turn_order.duplicate(),
 		"turn_time_left": turn_time_left,
 		"turn_time_limit": TURN_TIME_LIMIT,
 		"half_extent": ArenaLayout.HALF_EXTENT,
@@ -900,11 +973,11 @@ func _combatant_snapshot(c: Combatant) -> Dictionary:
 		"armed": bool(profile.get("armed", false)),
 	}
 	var reachable: Array[Vector2i] = []
+	var is_active: bool = status == Status.ACTIVE and _active_combatant_id() == c.id
 	var can_act: bool = (
-		status == Status.ACTIVE
-		and active_side == Combatant.TEAM_HEROES
+		is_active
 		and c.team == Combatant.TEAM_HEROES
-		and c.conscious and c.alive and not c.fled and not c.finished
+		and c.conscious and c.alive and not c.fled and not c.finished and not c.asleep
 	)
 	if can_act:
 		reachable = _reachable_for_snapshot(c)
@@ -924,6 +997,8 @@ func _combatant_snapshot(c: Combatant) -> Dictionary:
 		"movement_left": c.movement_left,
 		"action_used": c.action_used,
 		"finished": c.finished,
+		"initiative": int(_initiative_values.get(c.id, 0)),
+		"is_active": is_active,
 		"conscious": c.conscious,
 		"alive": c.alive,
 		"fled": c.fled,
@@ -1051,37 +1126,63 @@ func _grant_found_spellbook(book_id: String) -> void:
 	_log_add("find_skip", "Находка «%s» остаётся лежать: нет героя со свободным слотом (или такая книга уже есть)." % item.display_name)
 
 
-## --- Раунд, инициатива, фазы ---
+## --- Раунд, индивидуальная инициатива, ходы (M1.5+) ---
 
-func _advance_to_next_round() -> void:
-	var guard: int = 0
-	while status == Status.ACTIVE and guard < MAX_ROUNDS_PER_ADVANCE:
-		guard += 1
-		_begin_round()
-		if status != Status.ACTIVE:
-			return
-		if not _side_can_act(active_side):
-			_log_add("skip", "Раунд %d: сторона «%s» не может действовать и пропускает ход." % [round_number, _side_label(active_side)])
-			continue
-		if active_side == Combatant.TEAM_ENEMIES:
-			_run_enemy_phase()
-			if status == Status.ACTIVE:
-				continue
-			return
-		turn_time_left = TURN_TIME_LIMIT
-		return
-	if status == Status.ACTIVE:
-		_end_encounter(OUTCOME_STALEMATE)
+## Ускорить/замедлить ход противников (1.0 — обычный темп; тесты и E2E используют меньшее значение).
+func set_pacing_scale(scale: float) -> void:
+	pacing_scale = maxf(0.0, scale)
+
+
+func _paced(base_seconds: float) -> float:
+	return maxf(0.0, base_seconds * pacing_scale)
+
+
+## Сортировка инициативы: d6 по убыванию, при равенстве — выше бонус DEX,
+## затем герои раньше противников, затем порядок в ростере/индексе.
+static func _initiative_before(a: Dictionary, b: Dictionary) -> bool:
+	if int(a["roll"]) != int(b["roll"]):
+		return int(a["roll"]) > int(b["roll"])
+	if int(a["dex"]) != int(b["dex"]):
+		return int(a["dex"]) > int(b["dex"])
+	if bool(a["is_hero"]) != bool(b["is_hero"]):
+		return bool(a["is_hero"])
+	return int(a["index"]) < int(b["index"])
+
+
+## id активного участника (чья сейчас очередь хода); "" — ходов нет (бой окончен/не начат).
+func _active_combatant_id() -> String:
+	if status != Status.ACTIVE or _turn_index < 0 or _turn_index >= _turn_order.size():
+		return ""
+	var id: String = _turn_order[_turn_index]
+	return id if _combatants.has(id) else ""
+
+
+## Активный участник (чья сейчас очередь хода) или null.
+func get_active_combatant() -> Combatant:
+	var id: String = _active_combatant_id()
+	if id.is_empty():
+		return null
+	return _combatants.get(id) as Combatant
+
+
+## Бросок инициативы участника в текущем раунде (0, если не бросался).
+func _initiative_of(c: Combatant) -> int:
+	if c == null:
+		return 0
+	return int(_initiative_values.get(c.id, 0))
 
 
 func _begin_round() -> void:
 	round_number += 1
-	var init_roll: Dictionary = _roll_dice(
-		6, 1, "initiative", "encounter", "Инициатива: раунд %d" % round_number, {"round": round_number}
-	)
-	var init_dice: Array = init_roll.get("dice", [])
-	initiative_roll = int(init_dice[0]) if not init_dice.is_empty() else 1
-	active_side = Combatant.TEAM_ENEMIES if initiative_roll <= 3 else Combatant.TEAM_HEROES
+	_turn_order.clear()
+	_turn_index = -1
+	_initiative_values.clear()
+	_enemy_phase = ""
+	_enemy_timer = 0.0
+	_enemy_target_id = ""
+	_enemy_move_path.clear()
+	turn_time_left = 0.0
+	# В начале раунда у всех участников сбрасываются ресурсы хода (движение/действие/флаг завершения).
 	for c_variant: Variant in _combatants.values():
 		var c: Combatant = c_variant as Combatant
 		if c.is_out():
@@ -1098,60 +1199,185 @@ func _begin_round() -> void:
 		# Арбитражные эффекты Мастера (преимущество/помеха/режим B) НЕ сбрасываются в начале раунда:
 		# они действуют до следующего броска атаки/трюка цели, отмены Мастером или завершения хода героя.
 		# Так Мастер может выдать преимущество противнику в фазе героев — оно сработает в фазе противников.
-	turn_time_left = TURN_TIME_LIMIT if active_side == Combatant.TEAM_HEROES else 0.0
-	_log_add(
-		"initiative",
-		"Раунд %d. Инициатива d6 [%d] — первыми ходят %s." % [
-			round_number, initiative_roll, _side_label(active_side)
-		],
-		"", "", init_roll
-	)
-
-
-func _side_label(side: String) -> String:
-	if side == Combatant.TEAM_HEROES:
-		return "герои"
-	if side == Combatant.TEAM_ENEMIES:
-		return "противники"
-	return "—"
-
-
-func _side_can_act(side: String) -> bool:
-	for c_variant: Variant in _combatants.values():
-		var c: Combatant = c_variant as Combatant
-		if c.team == side and c.conscious and c.alive and not c.fled and not c.asleep:
-			return true
-	return false
-
-
-func _first_unfinished_hero() -> Combatant:
+	# Инициатива: тестовый/отладочный фиксированный порядок или честные броски d6 каждым участником.
+	if not turn_order_override.is_empty():
+		for id_variant: Variant in turn_order_override:
+			var id: String = str(id_variant)
+			if _combatants.has(id) and not _turn_order.has(id):
+				_turn_order.append(id)
+		for id: String in _order:
+			if not _turn_order.has(id):
+				_turn_order.append(id)
+		for id: String in _turn_order:
+			_initiative_values[id] = 0
+		initiative_roll = 0
+		_log_add("initiative", "Раунд %d. Порядок ходов: %s." % [round_number, _turn_order_text()])
+		return
+	var entries: Array[Dictionary] = []
+	var index: int = 0
 	for c_id: String in _order:
 		var c: Combatant = _combatants[c_id] as Combatant
-		if c.is_hero() and c.conscious and c.alive and not c.fled and not c.finished:
-			return c
-	return null
-
-
-func _advance_if_heroes_done() -> void:
-	if status != Status.ACTIVE or active_side != Combatant.TEAM_HEROES:
-		return
-	if _first_unfinished_hero() == null:
-		_advance_to_next_round()
-
-
-func _run_enemy_phase() -> void:
-	for c_id: String in _order.duplicate():
-		if status != Status.ACTIVE:
-			return
-		var c: Combatant = _combatants.get(c_id) as Combatant
-		if c == null or not c.is_enemy() or not c.conscious or not c.alive or c.fled or c.asleep:
+		if c.is_out():
+			index += 1
 			continue
-		_enemy_take_turn(c)
+		var roll: Dictionary = _roll_dice(
+			6, 1, "initiative", c.actor_key(),
+			"Инициатива: %s (раунд %d)" % [c.display_name, round_number],
+			{"round": round_number, "combatant": c.id}
+		)
+		var dice: Array = roll.get("dice", [])
+		var value: int = int(dice[0]) if not dice.is_empty() else 1
+		_initiative_values[c.id] = value
+		entries.append({"id": c.id, "roll": value, "dex": c.dex_bonus, "is_hero": c.is_hero(), "index": index})
+		index += 1
+	entries.sort_custom(_initiative_before)
+	for entry: Dictionary in entries:
+		_turn_order.append(str(entry["id"]))
+	initiative_roll = int(entries[0]["roll"]) if not entries.is_empty() else 0
+	_log_add("initiative", "Раунд %d. Инициатива: %s." % [round_number, _turn_order_text()])
 
 
-func _enemy_take_turn(c: Combatant) -> void:
+func _turn_order_text() -> String:
+	var parts: Array[String] = []
+	for c_id: String in _turn_order:
+		var c: Combatant = _combatants.get(c_id) as Combatant
+		if c == null:
+			continue
+		if turn_order_override.is_empty():
+			parts.append("%s %d" % [c.display_name, _initiative_of(c)])
+		else:
+			parts.append(c.display_name)
+	return ", ".join(parts)
+
+
+## Передать ход следующему участнику по порядку инициативы. Пропускает выбывших и спящих.
+## Когда порядок раунда исчерпан — начинает новый раунд (новые броски инициативы).
+## Если следующий участник — противник, запускает его пошаговый ход (дальше его двигает step()).
+func _advance_turn() -> void:
+	if status != Status.ACTIVE:
+		return
+	_enemy_phase = ""
+	_enemy_timer = 0.0
+	_enemy_target_id = ""
+	_enemy_move_path.clear()
+	turn_time_left = 0.0
+	var guard: int = 0
+	while status == Status.ACTIVE and guard < MAX_ROUNDS_PER_ADVANCE:
+		guard += 1
+		_turn_index += 1
+		if _turn_index >= _turn_order.size():
+			_begin_round()
+			continue
+		var c: Combatant = _combatants.get(_turn_order[_turn_index]) as Combatant
+		if c == null or c.is_out():
+			continue
+		if c.asleep:
+			c.finished = true
+			_log_add("skip", "%s спит и пропускает ход." % c.display_name, c.id)
+			continue
+		active_side = c.team
+		if c.is_hero():
+			c.finished = false
+			c.action_used = false
+			c.movement_left = c.effective_speed()
+			turn_time_left = TURN_TIME_LIMIT
+			return
+		_start_enemy_turn(c)
+		return
+	if status == Status.ACTIVE:
+		_end_encounter(OUTCOME_STALEMATE)
+
+
+## --- Ход противника в реальном времени (машина состояний) ---
+
+func _start_enemy_turn(c: Combatant) -> void:
+	_enemy_phase = "think"
+	_enemy_timer = _paced(ENEMY_THINK_DELAY)
+	_enemy_target_id = ""
+	_enemy_move_path.clear()
 	var target: Combatant = _nearest_hero(c.cell)
 	if target == null:
+		return
+	_enemy_target_id = target.id
+	var reach: int = _enemy_attack_reach(c)
+	if CombatGrid.distance(c.cell, target.cell) > reach:
+		_enemy_move_path = _enemy_path_to_reach(c, target, reach)
+
+
+## Дальность атаки противника: стрелок в ближнем бою бьёт без оружия (1 клетка), иначе — дальность оружия.
+func _enemy_attack_reach(c: Combatant) -> int:
+	var profile: Dictionary = _weapon_profile(c)
+	if str(profile["attack_mode"]) == "ranged" and not _is_engaged(c):
+		return int(profile["range_cells"])
+	return 1
+
+
+## Маршрут противника к ближайшей клетке, откуда он достаёт цель (не длиннее его перемещения).
+func _enemy_path_to_reach(c: Combatant, target: Combatant, reach: int) -> Array[Vector2i]:
+	var empty: Array[Vector2i] = []
+	if c.movement_left <= 0:
+		return empty
+	var blocked: Dictionary = _blocked_cells(c.id)
+	var candidates: Array[Vector2i] = CombatGrid.cells_within_reach(target.cell, reach, blocked)
+	var best_path: Array[Vector2i] = []
+	for cell: Vector2i in candidates:
+		var path: Array[Vector2i] = CombatGrid.shortest_path(c.cell, cell, blocked)
+		if path.is_empty():
+			continue
+		if best_path.is_empty() or path.size() < best_path.size():
+			best_path = path
+	if best_path.is_empty():
+		return empty
+	var steps: int = mini(c.movement_left, best_path.size())
+	var result: Array[Vector2i] = []
+	for i: int in range(steps):
+		result.append(best_path[i])
+	return result
+
+
+## Один шаг машины состояний хода противника (step вызывает его, когда истёк _enemy_timer):
+## "think" (пауза-осмотреться) → "move" (по одной клетке за шаг) → "windup" (замах) → удар → "recover" → конец хода.
+func _enemy_tick(c: Combatant) -> void:
+	match _enemy_phase:
+		"think":
+			if not _enemy_move_path.is_empty():
+				_enemy_phase = "move"
+				_enemy_timer = _paced(ENEMY_MOVE_STEP_DELAY)
+				return
+			_enemy_phase = "windup"
+			_enemy_timer = _paced(ENEMY_WINDUP_DELAY)
+		"move":
+			if _enemy_move_path.is_empty():
+				_enemy_phase = "windup"
+				_enemy_timer = _paced(ENEMY_WINDUP_DELAY)
+				return
+			var next_cell: Vector2i = _enemy_move_path.pop_front()
+			var old_cell: Vector2i = c.cell
+			c.cell = next_cell
+			c.movement_left = maxi(0, c.movement_left - 1)
+			c.yaw = yaw_from_delta(next_cell - old_cell)
+			_log_add("move", "%s перемещается в клетку (%d, %d)." % [c.display_name, next_cell.x, next_cell.y], c.id)
+			if _enemy_move_path.is_empty():
+				_enemy_phase = "windup"
+				_enemy_timer = _paced(ENEMY_WINDUP_DELAY)
+			else:
+				_enemy_timer = _paced(ENEMY_MOVE_STEP_DELAY)
+		"windup":
+			_enemy_phase = "recover"
+			_enemy_timer = _paced(ENEMY_RECOVER_DELAY)
+			_enemy_strike(c)
+		"recover":
+			_end_enemy_turn(c)
+		_:
+			_end_enemy_turn(c)
+
+
+## Удар противника в фазе "windup": цель перепроверяется (могла выбыть), стрелок в ближнем бою бьёт d2.
+func _enemy_strike(c: Combatant) -> void:
+	if status != Status.ACTIVE:
+		return
+	var target: Combatant = _combatants.get(_enemy_target_id) as Combatant
+	if target == null or not target.conscious or not target.alive or target.fled:
 		return
 	var profile: Dictionary = _weapon_profile(c)
 	var effective_profile: Dictionary = profile
@@ -1164,40 +1390,18 @@ func _enemy_take_turn(c: Combatant) -> void:
 		else:
 			reach = int(profile["range_cells"])
 	if CombatGrid.distance(c.cell, target.cell) > reach:
-		_move_enemy_towards(c, target, reach)
-	if status != Status.ACTIVE:
 		return
-	if CombatGrid.distance(c.cell, target.cell) <= reach and not c.action_used:
-		c.action_used = true
-		_face_towards(c, target.cell)
-		_execute_attack(c, target, effective_profile)
-		_check_end_conditions()
+	c.action_used = true
+	_face_towards(c, target.cell)
+	_execute_attack(c, target, effective_profile)
+	_check_end_conditions()
 
 
-## ИИ-перемещение: идёт по кратчайшему пути к ближайшей клетке, откуда цель в радиусе reach.
-func _move_enemy_towards(c: Combatant, target: Combatant, reach: int) -> void:
-	if c.movement_left <= 0:
-		return
-	var blocked: Dictionary = _blocked_cells(c.id)
-	var candidates: Array[Vector2i] = CombatGrid.cells_within_reach(target.cell, reach, blocked)
-	var best_path: Array[Vector2i] = []
-	for cell: Vector2i in candidates:
-		var path: Array[Vector2i] = CombatGrid.shortest_path(c.cell, cell, blocked)
-		if path.is_empty():
-			continue
-		if best_path.is_empty() or path.size() < best_path.size():
-			best_path = path
-	if best_path.is_empty():
-		return
-	var steps: int = mini(c.movement_left, best_path.size())
-	if steps <= 0:
-		return
-	var old_cell: Vector2i = c.cell
-	var destination: Vector2i = best_path[steps - 1]
-	c.cell = destination
-	c.movement_left -= steps
-	c.yaw = yaw_from_delta(destination - old_cell)
-	_log_add("move", "%s перемещается в клетку (%d, %d)." % [c.display_name, destination.x, destination.y], c.id)
+func _end_enemy_turn(c: Combatant) -> void:
+	c.finished = true
+	c.action_used = true
+	c.movement_left = 0
+	_advance_turn()
 
 
 func _nearest_hero(from_cell: Vector2i) -> Combatant:
@@ -1236,8 +1440,6 @@ func _validate_hero_turn(peer_id: int) -> Dictionary:
 	var c: Combatant = get_hero_combatant(peer_id)
 	if c == null:
 		return {"ok": false, "error": "Ваш герой не участвует в бою", "combatant": null}
-	if active_side != Combatant.TEAM_HEROES:
-		return {"ok": false, "error": "Сейчас ходят противники", "combatant": c}
 	if not c.alive:
 		return {"ok": false, "error": "Герой погиб", "combatant": c}
 	if not c.conscious:
@@ -1246,6 +1448,11 @@ func _validate_hero_turn(peer_id: int) -> Dictionary:
 		return {"ok": false, "error": "Герой вне боя", "combatant": c}
 	if c.finished:
 		return {"ok": false, "error": "Ход уже завершён", "combatant": c}
+	if _active_combatant_id() != c.id:
+		var active: Combatant = get_active_combatant()
+		if active != null and active.is_enemy():
+			return {"ok": false, "error": "Сейчас ходят противники", "combatant": c}
+		return {"ok": false, "error": "Сейчас не ваш ход", "combatant": c}
 	return {"ok": true, "error": "", "combatant": c}
 
 
@@ -1623,6 +1830,11 @@ func _end_encounter(outcome_value: String) -> void:
 	outcome = outcome_value
 	active_side = ""
 	turn_time_left = 0.0
+	_turn_index = -1
+	_enemy_phase = ""
+	_enemy_timer = 0.0
+	_enemy_target_id = ""
+	_enemy_move_path.clear()
 	for c_variant: Variant in _combatants.values():
 		var c: Combatant = c_variant as Combatant
 		c.finished = true

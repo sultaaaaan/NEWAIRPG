@@ -431,7 +431,10 @@ func _encounter_summary() -> String:
 	var snap: Dictionary = NetSession.latest_encounter
 	match str(snap.get("status", "")):
 		Encounter.STATUS_ACTIVE:
-			return "раунд %d, ходят %s" % [int(snap.get("round", 0)), "герои" if str(snap.get("active_side", "")) == "heroes" else "противники"]
+			var active_id: String = str(snap.get("active_combatant_id", ""))
+			var combatants: Dictionary = snap.get("combatants", {}) as Dictionary
+			var active_name: String = str((combatants.get(active_id, {}) as Dictionary).get("name", "—"))
+			return "раунд %d, ход: %s" % [int(snap.get("round", 0)), active_name]
 		Encounter.STATUS_ENDED:
 			return "завершён (%s)" % str(snap.get("outcome", ""))
 		_:

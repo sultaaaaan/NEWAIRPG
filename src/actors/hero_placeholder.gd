@@ -17,6 +17,7 @@ var display_name: String = ""
 
 var _body_material: StandardMaterial3D
 var _marker_material: StandardMaterial3D
+var _shake_tween: Tween = null
 
 
 func _ready() -> void:
@@ -93,3 +94,52 @@ func set_facing_direction(direction: Vector3) -> void:
 		return
 	flat_direction = flat_direction.normalized()
 	rotation = Vector3(0.0, atan2(-flat_direction.x, -flat_direction.z), 0.0)
+
+
+## --- Эффекты попадания (M1.5+) ---
+
+## Вспышка капсулы и короткий крен-встряска при попадании. Внешний код управляет только rotation.y,
+## поэтому наклон по Z безопасно анимировать здесь (по завершении возвращается в 0).
+func play_hit_flash() -> void:
+	if _body_material != null:
+		var base_color: Color = _body_material.albedo_color
+		var flash_color: Color = Color(1.0, 0.92, 0.86, base_color.a)
+		var color_tween: Tween = create_tween()
+		color_tween.tween_property(_body_material, "albedo_color", flash_color, 0.05)
+		color_tween.tween_property(_body_material, "albedo_color", base_color, 0.28)
+	if _name_label != null:
+		var base_modulate: Color = _name_label.modulate
+		var name_tween: Tween = create_tween()
+		name_tween.tween_property(_name_label, "modulate", Color(1.0, 0.55, 0.45, base_modulate.a), 0.05)
+		name_tween.tween_property(_name_label, "modulate", base_modulate, 0.3)
+	if _shake_tween != null and _shake_tween.is_valid():
+		_shake_tween.kill()
+	rotation.z = 0.0
+	_shake_tween = create_tween()
+	_shake_tween.tween_property(self, "rotation:z", 0.24, 0.05)
+	_shake_tween.tween_property(self, "rotation:z", -0.16, 0.08)
+	_shake_tween.tween_property(self, "rotation:z", 0.09, 0.08)
+	_shake_tween.tween_property(self, "rotation:z", 0.0, 0.1)
+
+
+## Всплывающая над фигурой надпись («−4», «КРИТ!», «промах»): поднимается и тает, затем удаляется.
+func spawn_float_text(text: String, color: Color = Color(1.0, 0.42, 0.34, 1.0), big: bool = false) -> void:
+	var label: Label3D = Label3D.new()
+	label.text = text
+	label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
+	label.no_depth_test = true
+	label.fixed_size = false
+	label.font_size = 96 if big else 72
+	label.pixel_size = 0.0045
+	label.outline_size = 14
+	label.outline_modulate = Color(0.05, 0.03, 0.03, 1.0)
+	label.modulate = color
+	label.position = Vector3(0.0, 2.55, 0.0)
+	add_child(label)
+	var start_y: float = label.position.y
+	var tween: Tween = create_tween()
+	tween.set_parallel(true)
+	tween.tween_property(label, "position:y", start_y + 1.15, 0.9).set_ease(Tween.EASE_OUT).set_trans(Tween.TRANS_CUBIC)
+	tween.tween_property(label, "modulate:a", 0.0, 0.65).set_delay(0.3)
+	tween.set_parallel(false)
+	tween.tween_callback(label.queue_free)

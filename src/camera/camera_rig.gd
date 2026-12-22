@@ -61,6 +61,10 @@ var _view_basis: Basis = Basis.IDENTITY
 var _ground_right: Vector3 = Vector3.RIGHT
 var _ground_forward: Vector3 = Vector3.FORWARD
 var _dragging: bool = false
+var _shake_time_left: float = 0.0
+var _shake_duration: float = 0.0
+var _shake_strength: float = 0.0
+var _shake_rng: RandomNumberGenerator = RandomNumberGenerator.new()
 
 
 func _ready() -> void:
@@ -98,7 +102,17 @@ func _process(delta: float) -> void:
 	_zoom_current = lerpf(_zoom_current, _zoom_target, zoom_weight)
 	if _camera.size != _zoom_current:
 		_camera.size = _zoom_current
+	if _shake_time_left > 0.0:
+		_shake_time_left = maxf(0.0, _shake_time_left - safe_delta)
 	_apply_camera_transform()
+
+
+## Короткая тряска камеры (попадание по герою игрока): strength — амплитуда в метрах, duration — секунды.
+func add_shake(strength: float = 0.3, duration: float = 0.35) -> void:
+	_shake_strength = maxf(_shake_strength * (_shake_time_left / maxf(_shake_duration, 0.001)), 0.0)
+	_shake_strength = maxf(strength, _shake_strength)
+	_shake_duration = maxf(duration, 0.01)
+	_shake_time_left = _shake_duration
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -241,4 +255,12 @@ func _apply_zoom_step(amount: float) -> void:
 
 
 func _apply_camera_transform() -> void:
-	_camera.global_transform = Transform3D(_view_basis, _focus_current + _view_basis.z * camera_distance)
+	var offset: Vector3 = Vector3.ZERO
+	if _shake_time_left > 0.0 and _shake_duration > 0.0:
+		var envelope: float = _shake_time_left / _shake_duration
+		var amplitude: float = _shake_strength * envelope * envelope
+		offset = (
+			_view_basis.x * _shake_rng.randf_range(-1.0, 1.0)
+			+ _view_basis.y * _shake_rng.randf_range(-1.0, 1.0)
+		) * amplitude
+	_camera.global_transform = Transform3D(_view_basis, _focus_current + _view_basis.z * camera_distance + offset)

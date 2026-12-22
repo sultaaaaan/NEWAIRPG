@@ -298,6 +298,10 @@ func _host_flow(world: Node) -> bool:
 	if not bool(_net.call("start_encounter", "goblin_patrol")):
 		failures.append("start_encounter вернул false")
 		return _host_report(tag, checks, failures)
+	# Ходы противников на сервере идут в реальном времени; в E2E их темп ускорен.
+	var encounter_obj: Variant = _net.get("_encounter")
+	if encounter_obj != null:
+		encounter_obj.call("set_pacing_scale", 0.05)
 	var active: bool = await _wait_until(func() -> bool: return str(_encounter().get("status", "")) == "active", 10.0)
 	checks["active"] = active
 	if not active:
@@ -330,9 +334,11 @@ func _host_flow(world: Node) -> bool:
 			if enemy != null:
 				enemy.set("hp", 1)
 
-	# 3. Ведём бой: пока клиент вне ауры и входит в неё, хост не завершает свой ход и не двигает
-	#    противников (фаза героев ждёт, таймер хода — 60 с) — так аура статична и предсказуема.
-	#    Ждём вход клиента в очередь, затем его выход за край ауры; после — добиваем противников.
+	# 3. Ведём бой (ходы строго по очереди инициативы; противники ходят в реальном времени).
+	#    Пока клиент вне ауры, хост на своём ходу ждёт и не завершает ход — раунд стоит на нём,
+	#    поэтому противники не приближаются и аура статична. Клиент входит в ауру — встаёт в очередь
+	#    сразу после активного участника (хост уступает ему ход). После его выхода за край ауры
+	#    хост ещё ~1.2 с не атакует (клиент проверяет возобновление реального времени), затем добивает противников.
 	var joined_seen: bool = false
 	var left_seen: bool = false
 	var left_seen_at_ms: int = 0
@@ -355,16 +361,19 @@ func _host_flow(world: Node) -> bool:
 			left_seen_at_ms = Time.get_ticks_msec()
 		if not has_client and _hero_snapshot_pos(client_peer).distance_to(client_pos_at_start) > 0.8:
 			client_moved_free = true
-		# После выхода клиента хост ещё ~1.2 с не атакует: клиент успевает убедиться, что бой продолжается,
-		# а предсказание и движение в реальном времени возобновились.
-		if (
-			joined_seen and left_seen and not has_client
-			and Time.get_ticks_msec() >= left_seen_at_ms + 1200
-			and str(snap.get("active_side", "")) == "heroes"
-		):
+		if str(snap.get("active_side", "")) == "heroes":
 			var local: Dictionary = _hero_view(snap, local_peer)
 			if not local.is_empty() and bool(local.get("can_act", false)):
-				await _host_act(snap, local)
+				if not joined_seen:
+					# Ждём входа клиента в ауру: хост не завершает ход, раунд стоит на нём.
+					await process_frame
+				elif not (left_seen and not has_client and Time.get_ticks_msec() >= left_seen_at_ms + 1200):
+					# Клиент в очереди (встал сразу после активного участника) — уступаем ему ход;
+					# после его выхода ещё ~1.2 с не атакуем.
+					_net.call("combat_end_turn")
+					await create_timer(0.05, true).timeout
+				else:
+					await _host_act(snap, local)
 				continue
 		await process_frame
 
@@ -530,13 +539,16 @@ func _client_flow(world: Node) -> bool:
 			failures.append("старт боя (клиент): не выполнено %s" % key)
 
 	# 3. Реальное время во время боя: герой вне ауры двигается, пока бой идёт.
+	# Держим клавишу, пока серверный снапшот не покажет смещение (устойчиво к подвисаниям процесса).
 	var pos_before: Vector3 = _hero_snapshot_pos(local_peer)
 	Input.action_press("move_down")
-	await create_timer(0.4, true).timeout
+	var moved_during: bool = await _wait_until(
+		func() -> bool: return _hero_snapshot_pos(local_peer).distance_to(pos_before) > 0.6, 8.0
+	)
 	Input.action_release("move_down")
-	await create_timer(0.3, true).timeout
+	await create_timer(0.25, true).timeout
 	var pos_after: Vector3 = _hero_snapshot_pos(local_peer)
-	checks["realtime_move_during_combat"] = pos_after.distance_to(pos_before) > 0.6
+	checks["realtime_move_during_combat"] = moved_during and pos_after.distance_to(pos_before) > 0.6
 	checks["still_not_in_queue"] = (
 		str(_encounter().get("status", "")) == "active" and _hero_view(_encounter(), local_peer).is_empty()
 	)
@@ -616,11 +628,13 @@ func _client_flow(world: Node) -> bool:
 		failures.append("предсказание героя не возобновилось после выхода из боя")
 	var pos_before2: Vector3 = _hero_snapshot_pos(local_peer)
 	Input.action_press("move_down")
-	await create_timer(0.4, true).timeout
+	var moved_after: bool = await _wait_until(
+		func() -> bool: return _hero_snapshot_pos(local_peer).distance_to(pos_before2) > 0.6, 8.0
+	)
 	Input.action_release("move_down")
-	await create_timer(0.3, true).timeout
+	await create_timer(0.25, true).timeout
 	var pos_after2: Vector3 = _hero_snapshot_pos(local_peer)
-	checks["realtime_move_after_leave"] = pos_after2.distance_to(pos_before2) > 0.6
+	checks["realtime_move_after_leave"] = moved_after and pos_after2.distance_to(pos_before2) > 0.6
 	if not bool(checks["realtime_move_after_leave"]):
 		failures.append("герой не двигается в реальном времени после выхода из боя (сдвиг %.2f м)" % pos_after2.distance_to(pos_before2))
 

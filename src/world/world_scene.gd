@@ -19,6 +19,9 @@ const GRID_LINE_Y: float = 0.02
 const TRIGGER_MARKER_Y: float = 0.035
 const MAX_AURA_SOURCES: int = 24
 const COMBAT_AURA_SHADER_PATH: String = "res://shaders/combat_aura.gdshader"
+const HIT_VIGNETTE_SHADER_PATH: String = "res://shaders/hit_vignette.gdshader"
+## Скорость анимации перемещения героя по маршруту в бою: секунд на клетку.
+const COMBAT_HERO_STEP_SECONDS: float = 0.12
 const CAMERA_HERO_FOCUS_HEIGHT: float = 0.85
 const REMOTE_SMOOTHING: float = 14.0
 const COLOR_NOTICE_NORMAL: Color = Color(0.8, 0.86, 0.95, 1.0)
@@ -44,6 +47,16 @@ const COLOR_NOTICE_ERROR: Color = Color(0.96, 0.57, 0.5, 1.0)
 var _heroes: Dictionary = {}  # int peer_id -> HeroPlaceholder
 var _remote_targets: Dictionary = {}  # int peer_id -> { "position": Vector3, "yaw": float }
 var _enemies: Dictionary = {}  # String combatant_id -> HeroPlaceholder
+var _enemy_targets: Dictionary = {}  # String combatant_id -> { "position": Vector3, "yaw": float }
+## Анимация перемещения героев в бою по маршруту: peer_id -> { "points": Array[Vector3], "index": int, "yaw": float }.
+var _combat_hero_anims: Dictionary = {}
+## Последняя известная боевая клетка героя-участника: peer_id -> Vector2i.
+var _combat_cells: Dictionary = {}
+## Последний обработанный seq журнала боя (для эффектов попаданий/промахов).
+var _last_combat_log_seq: int = 0
+var _hit_vignette: ColorRect = null
+var _hit_vignette_material: ShaderMaterial = null
+var _hit_vignette_tween: Tween = null
 var _npcs: Dictionary = {}  # String npc_id -> HeroPlaceholder (M1.5)
 var _npc_targets: Dictionary = {}  # String npc_id -> { "position": Vector3, "yaw": float }
 var _props: Dictionary = {}  # String prop_id -> Node3D (M1.5)
@@ -80,6 +93,7 @@ func _ready() -> void:
 	_build_trigger_marker()
 	_build_combat_aura()
 	_configure_camera_bounds()
+	_build_hit_vignette()
 	_hero_panel = HeroPanel.new()
 	_hero_panel.name = "HeroPanel"
 	_hud.add_child(_hero_panel)
@@ -114,6 +128,8 @@ func _ready() -> void:
 
 func _process(delta: float) -> void:
 	_smooth_remote_heroes(delta)
+	_advance_combat_hero_anims(delta)
+	_smooth_enemies(delta)
 	_smooth_npcs(delta)
 	_update_gm_notice_expiry()
 
@@ -363,6 +379,9 @@ func _smooth_remote_heroes(delta: float) -> void:
 		var peer_id: int = int(peer_key)
 		if _local_predictor != null and _local_predictor.is_active() and peer_id == _local_predictor.peer_id:
 			continue
+		# Герой в бою сейчас идёт по маршруту — им управляет _advance_combat_hero_anims.
+		if _combat_hero_anims.has(peer_id):
+			continue
 		var hero_variant: Variant = _heroes.get(peer_id)
 		if not (hero_variant is HeroPlaceholder):
 			continue
@@ -593,6 +612,14 @@ func _apply_encounter_snapshot(snapshot: Dictionary) -> void:
 	var order: Array = snapshot.get("order", [])
 	_sync_enemies(combatants, order)
 	var new_combatant_peers: Dictionary = {}
+	if snapshot_status == Encounter.STATUS_ACTIVE:
+		_process_combat_fx(snapshot)
+	if snapshot_status == Encounter.STATUS_ACTIVE and not _combat_active:
+		# Новый бой: анимации/клетки прошлого боя сбрасываем.
+		_combat_hero_anims.clear()
+		_combat_cells.clear()
+	if snapshot_status == Encounter.STATUS_ENDED:
+		_process_combat_fx(snapshot)
 	for id_variant: Variant in order:
 		var c_variant: Variant = combatants.get(str(id_variant), null)
 		if not (c_variant is Dictionary):
@@ -602,10 +629,17 @@ func _apply_encounter_snapshot(snapshot: Dictionary) -> void:
 			continue
 		var peer_id: int = int(c.get("peer_id", 0))
 		new_combatant_peers[peer_id] = true
+		var combat_cell: Vector2i = c.get("cell", Vector2i.ZERO) as Vector2i
 		_remote_targets[peer_id] = {
-			"position": GridMetrics.cell_center(c.get("cell", Vector2i.ZERO) as Vector2i),
+			"position": GridMetrics.cell_center(combat_cell),
 			"yaw": float(c.get("yaw", 0.0)),
 		}
+		if snapshot_status == Encounter.STATUS_ACTIVE:
+			_update_combat_hero_move(peer_id, combat_cell, float(c.get("yaw", 0.0)), snapshot)
+			_combat_cells[peer_id] = combat_cell
+		else:
+			_combat_hero_anims.erase(peer_id)
+			_combat_cells.erase(peer_id)
 	if snapshot_status == Encounter.STATUS_ACTIVE:
 		_combatant_peers = new_combatant_peers
 		_update_combat_aura_overlay(snapshot)
@@ -664,8 +698,18 @@ func _sync_enemies(combatants: Dictionary, order: Array) -> void:
 			node.setup_enemy(c_id, str(c.get("name", "Противник")), bool(c.get("is_leader", false)))
 			_enemies[c_id] = node
 		var cell: Vector2i = c.get("cell", Vector2i.ZERO)
-		node.global_position = GridMetrics.cell_center(cell)
-		node.rotation.y = float(c.get("yaw", 0.0))
+		var target_position: Vector3 = GridMetrics.cell_center(cell)
+		var target_yaw: float = float(c.get("yaw", 0.0))
+		if _combat_active and _enemy_targets.has(c_id):
+			# Противник идёт по клеткам в реальном времени — плавно догоняем цель (без телепортации).
+			_enemy_targets[c_id] = {"position": target_position, "yaw": target_yaw}
+		else:
+			node.global_position = target_position
+			node.rotation.y = target_yaw
+			if _combat_active:
+				_enemy_targets[c_id] = {"position": target_position, "yaw": target_yaw}
+			else:
+				_enemy_targets.erase(c_id)
 		var fled: bool = bool(c.get("fled", false))
 		var alive: bool = bool(c.get("alive", true))
 		var conscious: bool = bool(c.get("conscious", true))
@@ -688,8 +732,221 @@ func _sync_enemies(combatants: Dictionary, order: Array) -> void:
 		if not active_ids.has(existing_id):
 			var stale: HeroPlaceholder = _enemies[existing_id] as HeroPlaceholder
 			_enemies.erase(existing_id)
+			_enemy_targets.erase(existing_id)
 			if is_instance_valid(stale):
 				stale.queue_free()
+
+
+## Плавное движение противников к их клеткам по боевым снапшотам (сервер шагает их по клетке в реальном времени).
+func _smooth_enemies(delta: float) -> void:
+	if _enemy_targets.is_empty():
+		return
+	var weight: float = 1.0 - exp(-REMOTE_SMOOTHING * delta)
+	for enemy_key: Variant in _enemy_targets.keys():
+		var c_id: String = str(enemy_key)
+		var node_variant: Variant = _enemies.get(c_id)
+		if not (node_variant is HeroPlaceholder):
+			continue
+		var node: HeroPlaceholder = node_variant as HeroPlaceholder
+		var target: Dictionary = _enemy_targets[c_id] as Dictionary
+		node.global_position = node.global_position.lerp(target["position"] as Vector3, weight)
+		node.rotation.y = lerp_angle(node.rotation.y, float(target["yaw"]), weight)
+
+
+## Герой в бою сменил клетку — запускаем видимое перемещение по маршруту (BFS) со скоростью ~1 клетка / 0.12 с.
+func _update_combat_hero_move(peer_id: int, new_cell: Vector2i, new_yaw: float, snapshot: Dictionary) -> void:
+	var node: HeroPlaceholder = _heroes.get(peer_id) as HeroPlaceholder
+	if node == null:
+		return
+	if not _combat_cells.has(peer_id):
+		# Первый боевой снапшот для героя: сразу ставим в центр клетки.
+		_combat_hero_anims.erase(peer_id)
+		node.global_position = GridMetrics.cell_center(new_cell)
+		node.rotation.y = new_yaw
+		return
+	var old_cell: Vector2i = _combat_cells[peer_id] as Vector2i
+	if old_cell == new_cell:
+		return
+	_finish_combat_hero_anim(peer_id)
+	var points: Array[Vector3] = _combat_path_points(old_cell, new_cell, snapshot, peer_id)
+	_combat_hero_anims[peer_id] = {"points": points, "index": 0, "yaw": new_yaw}
+
+
+## Мгновенно завершить текущую анимацию перемещения героя (если он ходит несколько раз подряд).
+func _finish_combat_hero_anim(peer_id: int) -> void:
+	if not _combat_hero_anims.has(peer_id):
+		return
+	var anim: Dictionary = _combat_hero_anims[peer_id] as Dictionary
+	var points: Array = anim.get("points", []) as Array
+	var node: HeroPlaceholder = _heroes.get(peer_id) as HeroPlaceholder
+	if node != null and not points.is_empty():
+		var last: Vector3 = points[points.size() - 1] as Vector3
+		node.global_position = Vector3(last.x, node.global_position.y, last.z)
+		node.rotation.y = float(anim.get("yaw", node.rotation.y))
+	_combat_hero_anims.erase(peer_id)
+
+
+## Точки маршрута (центры клеток) от old_cell к new_cell в обход препятствий и занятых клеток.
+func _combat_path_points(old_cell: Vector2i, new_cell: Vector2i, snapshot: Dictionary, moving_peer: int) -> Array[Vector3]:
+	var points: Array[Vector3] = []
+	var blocked: Dictionary = {}
+	for cell_variant: Variant in snapshot.get("blocked_cells", []) as Array:
+		blocked[cell_variant as Vector2i] = true
+	var combatants: Dictionary = snapshot.get("combatants", {}) as Dictionary
+	for id_variant: Variant in snapshot.get("order", []) as Array:
+		var c: Dictionary = combatants.get(str(id_variant), {}) as Dictionary
+		if c.is_empty():
+			continue
+		if str(c.get("kind", "")) == Combatant.KIND_HERO and int(c.get("peer_id", 0)) == moving_peer:
+			continue
+		blocked[c.get("cell", Vector2i.ZERO) as Vector2i] = true
+	blocked.erase(old_cell)
+	var path: Array[Vector2i] = CombatGrid.shortest_path(old_cell, new_cell, blocked)
+	if path.is_empty():
+		points.append(GridMetrics.cell_center(new_cell))
+		return points
+	points.append(GridMetrics.cell_center(old_cell))
+	for step_cell: Vector2i in path:
+		points.append(GridMetrics.cell_center(step_cell))
+	return points
+
+
+## Продвинуть анимации перемещения героев в бою (равномерная скорость по маршруту).
+func _advance_combat_hero_anims(delta: float) -> void:
+	if _combat_hero_anims.is_empty():
+		return
+	var speed: float = GridMetrics.CELL_METERS / COMBAT_HERO_STEP_SECONDS
+	for peer_key: Variant in _combat_hero_anims.keys():
+		var peer_id: int = int(peer_key)
+		var anim: Dictionary = _combat_hero_anims[peer_id] as Dictionary
+		var node: HeroPlaceholder = _heroes.get(peer_id) as HeroPlaceholder
+		if node == null:
+			_combat_hero_anims.erase(peer_id)
+			continue
+		var points: Array = anim.get("points", []) as Array
+		var index: int = int(anim.get("index", 0))
+		var budget: float = speed * delta
+		var position_now: Vector3 = node.global_position
+		while index < points.size() and budget > 0.0:
+			var target: Vector3 = points[index] as Vector3
+			var to_target: Vector3 = Vector3(target.x - position_now.x, 0.0, target.z - position_now.z)
+			var dist: float = to_target.length()
+			if dist <= budget:
+				position_now = Vector3(target.x, position_now.y, target.z)
+				budget -= dist
+				index += 1
+			else:
+				position_now += to_target.normalized() * budget
+				budget = 0.0
+		node.global_position = position_now
+		node.rotation.y = lerp_angle(node.rotation.y, float(anim.get("yaw", node.rotation.y)), 1.0 - exp(-18.0 * delta))
+		if index >= points.size():
+			_combat_hero_anims.erase(peer_id)
+		else:
+			anim["index"] = index
+
+
+## --- Эффекты попаданий (M1.5+) ---
+
+func _build_hit_vignette() -> void:
+	_hit_vignette = ColorRect.new()
+	_hit_vignette.name = "HitVignette"
+	_hit_vignette.color = Color(1.0, 1.0, 1.0, 1.0)
+	_hit_vignette.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_hit_vignette.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	var shader: Shader = load(HIT_VIGNETTE_SHADER_PATH) as Shader
+	if shader == null:
+		push_warning("WorldScene: шейдер виньетки попадания не найден: %s" % HIT_VIGNETTE_SHADER_PATH)
+		return
+	_hit_vignette_material = ShaderMaterial.new()
+	_hit_vignette_material.shader = shader
+	_hit_vignette_material.set_shader_parameter("intensity", 0.0)
+	_hit_vignette.material = _hit_vignette_material
+	_hit_vignette.visible = false
+	_hud.add_child(_hit_vignette)
+	_hud.move_child(_hit_vignette, 0)
+
+
+## Разобрать новые записи журнала боя: попадания/криты/промахи запускают эффекты на клиенте.
+func _process_combat_fx(snapshot: Dictionary) -> void:
+	var total: int = int(snapshot.get("log_total", 0))
+	if _last_combat_log_seq == 0:
+		_last_combat_log_seq = total
+		return
+	if total <= _last_combat_log_seq:
+		if total < _last_combat_log_seq:
+			_last_combat_log_seq = total
+		return
+	var rolls_by_id: Dictionary = {}
+	for roll_variant: Variant in snapshot.get("rolls", []) as Array:
+		var roll: Dictionary = roll_variant
+		rolls_by_id[int(roll.get("roll_id", 0))] = roll
+	var new_entries: Array[Dictionary] = []
+	for entry_variant: Variant in snapshot.get("log", []) as Array:
+		var entry: Dictionary = entry_variant
+		if int(entry.get("seq", 0)) > _last_combat_log_seq:
+			new_entries.append(entry)
+	new_entries.sort_custom(func(a: Dictionary, b: Dictionary) -> bool: return int(a.get("seq", 0)) < int(b.get("seq", 0)))
+	for entry: Dictionary in new_entries:
+		_last_combat_log_seq = maxi(_last_combat_log_seq, int(entry.get("seq", 0)))
+		var kind: String = str(entry.get("kind", ""))
+		if kind != "attack_hit" and kind != "attack_crit" and kind != "attack_miss":
+			continue
+		var target_id: String = str(entry.get("target", ""))
+		if kind == "attack_miss":
+			_play_miss_fx(target_id)
+			continue
+		var damage: int = 0
+		for roll_id_variant: Variant in entry.get("roll_ids", []) as Array:
+			var roll_entry: Dictionary = rolls_by_id.get(int(roll_id_variant), {}) as Dictionary
+			if str(roll_entry.get("kind", "")) == "damage":
+				damage = int(roll_entry.get("total", 0))
+		_play_hit_fx(target_id, damage, kind == "attack_crit")
+
+
+func _placeholder_for_target(target_id: String) -> HeroPlaceholder:
+	if target_id.begins_with("hero:"):
+		return _heroes.get(int(target_id.trim_prefix("hero:"))) as HeroPlaceholder
+	if target_id.begins_with("enemy:"):
+		return _enemies.get(target_id) as HeroPlaceholder
+	return null
+
+
+## Попадание по участнику: вспышка и тряска фигуры + всплывающее число урона; если это герой игрока —
+## красная виньетка по краям экрана и тряска камеры.
+func _play_hit_fx(target_id: String, damage: int, crit: bool) -> void:
+	var node: HeroPlaceholder = _placeholder_for_target(target_id)
+	if node != null:
+		node.play_hit_flash()
+		var text: String = "−%d" % damage if damage > 0 else ("КРИТ!" if crit else "попадание")
+		node.spawn_float_text(text, Color(1.0, 0.86, 0.3, 1.0) if crit else Color(1.0, 0.42, 0.34, 1.0), crit)
+	var is_local_hero: bool = target_id == "hero:%d" % NetSession.local_peer_id
+	if is_local_hero:
+		_play_hit_vignette(1.0 if crit else 0.8)
+		if _camera_rig != null:
+			_camera_rig.add_shake(0.36 if crit else 0.26, 0.42 if crit else 0.34)
+
+
+func _play_miss_fx(target_id: String) -> void:
+	var node: HeroPlaceholder = _placeholder_for_target(target_id)
+	if node != null:
+		node.spawn_float_text("промах", Color(0.72, 0.76, 0.84, 1.0), false)
+
+
+func _play_hit_vignette(strength: float) -> void:
+	if _hit_vignette == null or _hit_vignette_material == null:
+		return
+	if _hit_vignette_tween != null and _hit_vignette_tween.is_valid():
+		_hit_vignette_tween.kill()
+	var start_value: float = clampf(strength, 0.0, 1.0)
+	_hit_vignette.visible = true
+	_hit_vignette_material.set_shader_parameter("intensity", start_value)
+	_hit_vignette_tween = create_tween()
+	_hit_vignette_tween.tween_method(
+		func(value: float) -> void: _hit_vignette_material.set_shader_parameter("intensity", value),
+		start_value, 0.0, 0.55
+	)
+	_hit_vignette_tween.tween_callback(func() -> void: _hit_vignette.visible = false)
 
 
 ## Клик по клетке во время боя: перемещение, если локальный герой в бою и клетка достижима.

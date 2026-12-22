@@ -61,9 +61,10 @@ func _roster(seed_value: int, weapons: Dictionary) -> HeroRoster:
 	return _helper._make_roster(seed_value, weapons)
 
 
-func _new_encounter(def: EncounterData, roster: HeroRoster, seed_value: int, positions: Dictionary = {}, extra: Array[Vector2i] = []) -> Encounter:
+func _new_encounter(def: EncounterData, roster: HeroRoster, seed_value: int, positions: Dictionary = {}, extra: Array[Vector2i] = [], hero_peers: Array[int] = []) -> Encounter:
 	var encounter: Encounter = Encounter.new()
-	var start_error: String = encounter.start(def, roster, KnaveDice.new(seed_value), positions, extra)
+	encounter.turn_order_override = _helper._fixed_order(roster, def)
+	var start_error: String = encounter.start(def, roster, KnaveDice.new(seed_value), positions, extra, hero_peers)
 	assert(start_error == "", "Encounter.start: %s" % start_error)
 	return encounter
 
@@ -325,7 +326,7 @@ func _test_encounter_arbiter() -> void:
 
 	# Доп. препятствия (объекты Мастера) непроходимы и учитываются при расстановке.
 	var roster_block: HeroRoster = _roster(5101, {1: "heavy_weapon"})
-	var seed_block: int = _seed_for([_step(6, 1, hero_turn)])
+	var seed_block: int = 1
 	var extra: Array[Vector2i] = [Vector2i(-1, 0), Vector2i(0, -6)]
 	var encounter_block: Encounter = _new_encounter(def, roster_block, seed_block, {1: GridMetrics.cell_center(Vector2i(-2, 0))}, extra)
 	_check_eq(encounter_block.request_move(1, Vector2i(-1, 0)), "Клетка занята препятствием", "клетка объекта Мастера непроходима в бою")
@@ -336,7 +337,6 @@ func _test_encounter_arbiter() -> void:
 
 	# Преимущество (режим A): следующий бросок атаки — 2d20 (большая), затем эффект расходуется.
 	var seed_adv: int = _seed_for([
-		_step(6, 1, hero_turn),
 		_step(20, 2, CombatSmokeTest._max_between(15, 19)),
 		_step(10, 1),
 	])
@@ -364,7 +364,6 @@ func _test_encounter_arbiter() -> void:
 
 	# Помеха от Мастера перекрывает естественное преимущество (цель сбита с ног — обычно преимущество).
 	var seed_dis: int = _seed_for([
-		_step(6, 1, hero_turn),
 		_step(20, 2, CombatSmokeTest._min_between(15, 18)),
 		_step(10, 1),
 	])
@@ -383,7 +382,7 @@ func _test_encounter_arbiter() -> void:
 
 	# Снятие арбитражных эффектов.
 	var roster_clear: HeroRoster = _roster(5104, {1: "medium_weapon"})
-	var encounter_clear: Encounter = _new_encounter(def, roster_clear, _seed_for([_step(6, 1, hero_turn)]), {1: GridMetrics.cell_center(Vector2i(-2, -4))})
+	var encounter_clear: Encounter = _new_encounter(def, roster_clear, 1, {1: GridMetrics.cell_center(Vector2i(-2, -4))})
 	encounter_clear.gm_grant_arbiter("hero:1", "advantage", "A")
 	_check_eq(encounter_clear.gm_clear_arbiter("hero:1"), "", "снятие эффектов разрешено")
 	_check_eq(encounter_clear.get_combatant("hero:1").arbiter_mode, "", "после снятия режим пуст")
@@ -396,7 +395,6 @@ func _test_encounter_arbiter() -> void:
 
 	# Режим B: атака + трюк в одном ходу без преимущества.
 	var seed_b: int = _seed_for([
-		_step(6, 1, hero_turn),
 		_step(20, 1, CombatSmokeTest._eq_die(5)),
 		_step(20, 1, CombatSmokeTest._eq_die(20)),
 	])
@@ -428,7 +426,7 @@ func _test_encounter_arbiter() -> void:
 	_check_eq(encounter_b.request_stunt(1, Encounter.STUNT_PUSH, "enemy:1"), "Действие уже использовано", "после трюка действие уже потрачено")
 	# Если герой завершает ход, не воспользовавшись трюком, флаги сбрасываются.
 	var roster_b2: HeroRoster = _roster(5106, {1: "medium_weapon"})
-	var encounter_b2: Encounter = _new_encounter(def, roster_b2, _seed_for([_step(6, 1, hero_turn)]), {1: GridMetrics.cell_center(Vector2i(-2, -4))})
+	var encounter_b2: Encounter = _new_encounter(def, roster_b2, 1, {1: GridMetrics.cell_center(Vector2i(-2, -4))})
 	encounter_b2.gm_grant_arbiter("hero:1", "advantage", "B")
 	encounter_b2.request_attack(1, "enemy:1")
 	_check_eq(encounter_b2.request_end_turn(1), "", "герой может завершить ход, не используя трюк")
@@ -436,26 +434,25 @@ func _test_encounter_arbiter() -> void:
 
 	# Преимущество, выданное противнику: его атака в фазе противников бросается с преимуществом.
 	var seed_enemy_adv: int = _seed_for([
-		_step(6, 1, hero_turn),
-		_step(6, 1, CombatSmokeTest._enemy_turn),
 		_step(20, 2, CombatSmokeTest._max_between(2, 7)),
 		_step(20, 1, func(vals: Array) -> bool: return int(vals[0]) <= 7),
 		_step(20, 1, func(vals: Array) -> bool: return int(vals[0]) <= 7),
-		_step(6, 1, hero_turn),
 	])
 	var roster_ea: HeroRoster = _roster(5107, {1: "heavy_weapon"})
 	var encounter_ea: Encounter = _new_encounter(def, roster_ea, seed_enemy_adv, {1: GridMetrics.cell_center(Vector2i(0, -5))})
 	_check_eq(encounter_ea.gm_grant_arbiter("enemy:0", "advantage", "A"), "", "преимущество выдано вожаку")
 	_check_eq(encounter_ea.request_end_turn(1), "", "герой завершает ход")
+	_check_eq(str(encounter_ea.get_snapshot()["active_combatant_id"]), "enemy:0", "ход перешёл вожаку")
+	_helper._pump_enemies(encounter_ea)
 	var ea_snapshot: Dictionary = encounter_ea.get_snapshot()
 	var chief_rolls: Array[Dictionary] = _rolls_by_actor_kind(ea_snapshot, "attack", "enemy:0")
-	_check_eq(chief_rolls.size(), 1, "вожак атаковал в фазе противников")
+	_check_eq(chief_rolls.size(), 1, "вожак атаковал в свой ход")
 	if not chief_rolls.is_empty():
 		_check_eq(str(chief_rolls[0]["mode"]), "advantage", "атака вожака — с преимуществом от Мастера")
 		_check_eq((chief_rolls[0]["dice"] as Array).size(), 2, "преимущество вожака — 2d20")
 		_check(not bool(chief_rolls[0]["success"]), "d20 2–7 (+2 ≤ 9) — промах по ЗЩ 11")
 	_check_eq(encounter_ea.get_combatant("enemy:0").arbiter_mode, "", "режим вожака израсходован")
-	_check_eq(encounter_ea.round_number, 3, "после фазы противников снова раунд героев")
+	_check_eq(encounter_ea.round_number, 2, "после ходов противников — новый раунд и ход героя")
 
 
 func _rolls_kind_actor(snapshot: Dictionary, kind: String, actor: String) -> Array[Dictionary]:
@@ -467,10 +464,10 @@ func _rolls_kind_actor(snapshot: Dictionary, kind: String, actor: String) -> Arr
 func _test_encounter_gm_stunt_and_morale() -> void:
 	var def: EncounterData = ContentDB.get_encounter("goblin_patrol")
 	var hero_turn: Callable = CombatSmokeTest._hero_turn
-	var seed_init_heroes: int = _seed_for([_step(6, 1, hero_turn)])
+	var seed_init_heroes: int = 1
 
 	# Трюк Мастера: провал спасброска → цель сбита с ног; бросок в журнале (kind = gm_stunt_save).
-	var seed_fail_save: int = _seed_for([_step(6, 1, hero_turn), _step(20, 1, CombatSmokeTest._eq_die(1))])
+	var seed_fail_save: int = _seed_for([_step(20, 1, CombatSmokeTest._eq_die(1))])
 	var roster: HeroRoster = _roster(5201, {1: "heavy_weapon"})
 	var encounter: Encounter = _new_encounter(def, roster, seed_fail_save, {1: GridMetrics.cell_center(Vector2i(-2, 0))})
 	var stunt_res: Dictionary = encounter.gm_stunt("enemy:0", "str", 15, "prone", "Сбить с ног")
@@ -493,7 +490,7 @@ func _test_encounter_gm_stunt_and_morale() -> void:
 	_check_eq(_rolls_of_kind(encounter.get_snapshot(), "gm_stunt_save").size(), 1, "один бросок на один трюк")
 
 	# Успешный спасбросок: эффект не применяется.
-	var seed_save_ok: int = _seed_for([_step(6, 1, hero_turn), _step(20, 1, CombatSmokeTest._eq_die(20))])
+	var seed_save_ok: int = _seed_for([_step(20, 1, CombatSmokeTest._eq_die(20))])
 	var roster2: HeroRoster = _roster(5202, {1: "heavy_weapon"})
 	var encounter2: Encounter = _new_encounter(def, roster2, seed_save_ok, {1: GridMetrics.cell_center(Vector2i(-2, 0))})
 	var stunt_ok: Dictionary = encounter2.gm_stunt("enemy:0", "str", 15, "prone", "Сбить с ног")
@@ -503,7 +500,7 @@ func _test_encounter_gm_stunt_and_morale() -> void:
 	_check(str(stunt_ok["text"]).contains("Эффект не применён"), "текст при успешном спасброске")
 
 	# Обезоруживание героя трюком Мастера: герой бьёт без оружия (d2), пока обезоружен.
-	var seed_hero_disarm: int = _seed_for([_step(6, 1, hero_turn), _step(20, 1, CombatSmokeTest._eq_die(1))])
+	var seed_hero_disarm: int = _seed_for([_step(20, 1, CombatSmokeTest._eq_die(1))])
 	var roster3: HeroRoster = _roster(5203, {1: "heavy_weapon"})
 	var encounter3: Encounter = _new_encounter(def, roster3, seed_hero_disarm, {1: GridMetrics.cell_center(Vector2i(-2, -4))})
 	var disarm_hero: Dictionary = encounter3.gm_stunt("hero:1", "dex", 15, "disarm", "Обезоружить")
@@ -514,7 +511,7 @@ func _test_encounter_gm_stunt_and_morale() -> void:
 	_check_eq(_logs_of_kind(encounter3.get_snapshot(), "arbiter").size(), 1, "в логе запись трюка с обезоруживанием")
 
 	# Состояние «спит» и «none».
-	var seed_misc: int = _seed_for([_step(6, 1, hero_turn), _step(20, 1, CombatSmokeTest._eq_die(1)), _step(20, 1, CombatSmokeTest._eq_die(1))])
+	var seed_misc: int = _seed_for([_step(20, 1, CombatSmokeTest._eq_die(1)), _step(20, 1, CombatSmokeTest._eq_die(1))])
 	var roster4: HeroRoster = _roster(5204, {1: "heavy_weapon"})
 	var encounter4: Encounter = _new_encounter(def, roster4, seed_misc, {1: GridMetrics.cell_center(Vector2i(-2, 0))})
 	var sleep_res: Dictionary = encounter4.gm_stunt("enemy:1", "con", 15, "asleep", "Сон")
@@ -531,7 +528,6 @@ func _test_encounter_gm_stunt_and_morale() -> void:
 
 	# Проверка морали по требованию Мастера.
 	var seed_morale: int = _seed_for([
-		_step(6, 1, hero_turn),
 		_step(6, 2, CombatSmokeTest._sum_at_least(8)),
 		_step(6, 2, CombatSmokeTest._sum_between(7, 8)),
 	])
@@ -705,12 +701,12 @@ func _test_gm_service_arbiter_in_combat() -> void:
 
 	# Сценарий 1: преимущество (A) через сервис, затем атака героя использует его.
 	var seed_scenario1: int = _seed_for([
-		_step(6, 1, hero_turn),
 		_step(20, 2, CombatSmokeTest._max_between(15, 19)),
 		_step(10, 1),
 	])
 	_align_dice(dice, seed_scenario1)
 	var encounter: Encounter = Encounter.new()
+	encounter.turn_order_override = _helper._fixed_order(roster, def)
 	_check_eq(encounter.start(def, roster, dice, {1: GridMetrics.cell_center(Vector2i(-2, -4))}), "", "бой для арбитража начат")
 	var grant_res: Dictionary = gm.execute("arbiter_advantage", {"target": "hero:1", "kind": "advantage", "mode": "A"}, encounter)
 	_check(bool(grant_res["ok"]), "arbiter_advantage через сервис выполнен")
@@ -728,8 +724,9 @@ func _test_gm_service_arbiter_in_combat() -> void:
 	var roster2: HeroRoster = _roster(5402, {1: "medium_weapon"})
 	var gm2: GmService = GmService.new()
 	gm2.configure(registry, roster2)
-	_align_dice(roster2.get_dice(), _seed_for([_step(6, 1, hero_turn)]))
+	_align_dice(roster2.get_dice(), 1)
 	var encounter2: Encounter = Encounter.new()
+	encounter2.turn_order_override = _helper._fixed_order(roster2, def)
 	encounter2.start(def, roster2, roster2.get_dice(), {1: GridMetrics.cell_center(Vector2i(-2, -4))})
 	_check(bool(gm2.execute("arbiter_advantage", {"target": "hero:1", "kind": "advantage", "mode": "B"}, encounter2)["ok"]), "режим B через сервис")
 	_check_eq(encounter2.get_combatant("hero:1").arbiter_combo, true, "режим B выставил combo")
@@ -746,12 +743,12 @@ func _test_gm_service_arbiter_in_combat() -> void:
 	var dice3: KnaveDice = roster3.get_dice()
 	# Броски после инициативы: 1) проверка CON вожака d20=1; 2) спасбросок STR вожака от трюка d20=1; 3) мораль гоблина 2d6 ≥ 8.
 	_align_dice(dice3, _seed_for([
-		_step(6, 1, hero_turn),
 		_step(20, 1, CombatSmokeTest._eq_die(1)),
 		_step(20, 1, CombatSmokeTest._eq_die(1)),
 		_step(6, 2, CombatSmokeTest._sum_at_least(8)),
 	]))
 	var encounter3: Encounter = Encounter.new()
+	encounter3.turn_order_override = _helper._fixed_order(roster3, def)
 	encounter3.start(def, roster3, dice3, {1: GridMetrics.cell_center(Vector2i(-2, 0))})
 	var check_res: Dictionary = gm3.execute("arbiter_check", {"target": "enemy:0", "ability": "con", "dc": 12, "mode": "normal"}, encounter3)
 	_check(bool(check_res["ok"]), "проверка противника в бою выполнена")

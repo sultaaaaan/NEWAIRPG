@@ -17,7 +17,7 @@ const HOST_WEAPON_ID: String = "heavy_weapon"
 const HOST_WEAPON_NAME: String = "Тяжёлое оружие"
 const CLIENT_WEAPON_ID: String = "bow"
 const SPELLBOOK_SLEEP_NAME: String = "Книга заклинаний: Сон"
-const TURN_BUDGET_MS: int = 70000
+const TURN_BUDGET_MS: int = 90000
 const MAX_TURNS: int = 80
 
 
@@ -119,9 +119,20 @@ func _run_host(menu: Node) -> bool:
 			h.set("max_hp", 40)
 			h.set("hp", 40)
 	# Хост принудительно начинает встречу (как это позже будет делать GM-консоль); клиент получает RPC.
+	# Ходы противников на сервере идут в реальном времени; в E2E их темп ускорен, чтобы тест не ждал секунды.
 	if not bool(_net.call("start_encounter", "goblin_patrol")):
 		print("%s FAIL: start_encounter вернул false" % tag)
 		return false
+	var encounter_obj: Variant = _net.get("_encounter")
+	if encounter_obj != null:
+		encounter_obj.call("set_pacing_scale", 0.05)
+		# Запас HP противникам: при индивидуальной инициативе бой не должен закончиться раньше,
+		# чем оба героя успеют сходить и применить приёмы (проверяем механику, а не баланс).
+		for enemy_id: String in ["enemy:0", "enemy:1", "enemy:2"]:
+			var enemy_c: Variant = encounter_obj.call("get_combatant", enemy_id)
+			if enemy_c != null:
+				enemy_c.set("max_hp", 14)
+				enemy_c.set("hp", 14)
 	var played: bool = await _play_combat(world, true)
 	if not played:
 		return false

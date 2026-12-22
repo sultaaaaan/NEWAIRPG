@@ -26,6 +26,7 @@ const STUNT_PUSH: String = "push"
 var _panel: PanelContainer = null
 var _title_label: Label = null
 var _summary_label: Label = null
+var _order_label: Label = null
 var _timer_label: Label = null
 var _content: VBoxContainer = null
 var _rebuild_scheduled: bool = false
@@ -52,7 +53,12 @@ func _process(_delta: float) -> void:
 		_timer_label.text = ""
 		return
 	var snapshot: Dictionary = NetSession.latest_encounter
-	if str(snapshot.get("active_side", "")) != Combatant.TEAM_HEROES:
+	# Таймер хода — только когда очередь хода у локального героя.
+	if (
+		NetSession.get_local_role_string() != SessionService.ROLE_PLAYER
+		or str(snapshot.get("active_combatant_id", "")) != "hero:%d" % NetSession.local_peer_id
+		or str(snapshot.get("active_side", "")) != Combatant.TEAM_HEROES
+	):
 		_timer_label.text = ""
 		return
 	var elapsed: float = float(Time.get_ticks_msec() - _snapshot_received_ms) / 1000.0
@@ -103,6 +109,8 @@ func _build_shell() -> void:
 	layout.add_child(_title_label)
 	_summary_label = _make_label("", 13, COLOR_TEXT, true)
 	layout.add_child(_summary_label)
+	_order_label = _make_label("", 12, COLOR_MUTED, true)
+	layout.add_child(_order_label)
 	_timer_label = _make_label("", 13, COLOR_WARN)
 	layout.add_child(_timer_label)
 
@@ -182,18 +190,19 @@ func _rebuild() -> void:
 
 	var combatants: Dictionary = snapshot.get("combatants", {})
 	var order: Array = snapshot.get("order", [])
-	var active_side: String = str(snapshot.get("active_side", ""))
-	var side_text: String = "—"
-	if active_side == Combatant.TEAM_HEROES:
-		side_text = "герои"
-	elif active_side == Combatant.TEAM_ENEMIES:
-		side_text = "противники"
 	if snapshot_status == Encounter.STATUS_ACTIVE:
-		_summary_label.text = "Раунд %d · инициатива d6 [%d] · ходят: %s" % [
-			int(snapshot.get("round", 0)), int(snapshot.get("initiative_roll", 0)), side_text
+		var active_id: String = str(snapshot.get("active_combatant_id", ""))
+		var active_view: Dictionary = combatants.get(active_id, {}) as Dictionary
+		var active_name: String = str(active_view.get("name", "—"))
+		_summary_label.text = "Раунд %d · ход: %s (инициатива %d)" % [
+			int(snapshot.get("round", 0)), active_name, int(active_view.get("initiative", 0))
 		]
+		_order_label.text = "Порядок ходов: %s" % _turn_order_text(snapshot)
+		_order_label.visible = true
 	else:
 		_summary_label.text = "Раунд %d завершён · итог: %s" % [int(snapshot.get("round", 0)), _outcome_label(outcome)]
+		_order_label.text = ""
+		_order_label.visible = false
 
 	var local_id: String = ""
 	var local: Dictionary = {}
@@ -277,6 +286,22 @@ func _rebuild() -> void:
 			_add_wrapped(text, _log_color(str(entry.get("kind", ""))), 12)
 
 
+## Текст порядка ходов текущего раунда: «Имя (5) → Имя (4) → …».
+func _turn_order_text(snapshot: Dictionary) -> String:
+	var combatants: Dictionary = snapshot.get("combatants", {}) as Dictionary
+	var parts: Array[String] = []
+	for id_variant: Variant in snapshot.get("turn_order", []) as Array:
+		var c_id: String = str(id_variant)
+		var c: Dictionary = combatants.get(c_id, {}) as Dictionary
+		if c.is_empty():
+			continue
+		var part: String = "%s (%d)" % [str(c.get("name", c_id)), int(c.get("initiative", 0))]
+		if c_id == str(snapshot.get("active_combatant_id", "")):
+			part = "▶ " + part
+		parts.append(part)
+	return " → ".join(parts)
+
+
 func _local_status_text(snapshot: Dictionary, local: Dictionary) -> String:
 	var snapshot_status: String = str(snapshot.get("status", ""))
 	if snapshot_status == Encounter.STATUS_ENDED:
@@ -285,12 +310,17 @@ func _local_status_text(snapshot: Dictionary, local: Dictionary) -> String:
 		return "Ваш герой погиб."
 	if not bool(local.get("conscious", true)):
 		return "Ваш герой без сознания и не может действовать."
-	if str(snapshot.get("active_side", "")) != Combatant.TEAM_HEROES:
-		return "Ходят противники…"
+	if bool(local.get("is_active", false)):
+		if bool(local.get("finished", false)):
+			return "Вы завершили ход — ждём следующего участника."
+		var action_text: String = "использовано" if bool(local.get("action_used", false)) else "доступно"
+		return "Ваш ход: перемещение %d · действие: %s." % [int(local.get("movement_left", 0)), action_text]
 	if bool(local.get("finished", false)):
-		return "Вы завершили ход — ждём остальных героев."
-	var action_text: String = "использовано" if bool(local.get("action_used", false)) else "доступно"
-	return "Ваш ход: перемещение %d · действие: %s." % [int(local.get("movement_left", 0)), action_text]
+		return "Вы завершили ход — ждём остальных."
+	var active_id: String = str(snapshot.get("active_combatant_id", ""))
+	var combatants: Dictionary = snapshot.get("combatants", {}) as Dictionary
+	var active_name: String = str((combatants.get(active_id, {}) as Dictionary).get("name", "…"))
+	return "Ходит %s — дождитесь своего хода." % active_name
 
 
 func _local_status_color(snapshot: Dictionary, local: Dictionary) -> Color:
@@ -312,6 +342,9 @@ func _build_enemy_card(enemy: Dictionary, local: Dictionary, local_can_act: bool
 	var title: String = str(enemy.get("name", "Противник"))
 	if bool(enemy.get("is_leader", false)):
 		title = "★ %s (лидер)" % title
+	title += " · иниц. %d" % int(enemy.get("initiative", 0))
+	if bool(enemy.get("is_active", false)):
+		title = "▶ " + title
 	var downed: bool = not bool(enemy.get("alive", true)) or not bool(enemy.get("conscious", true)) or bool(enemy.get("fled", false))
 	column.add_child(_make_label(title, 14, COLOR_MUTED if downed else COLOR_ENEMY, true))
 	var cell: Vector2i = enemy.get("cell", Vector2i.ZERO)
@@ -371,6 +404,9 @@ func _build_hero_card(hero: Dictionary, is_local: bool, local: Dictionary, local
 	var title: String = str(hero.get("name", "Герой"))
 	if is_local:
 		title += " (вы)"
+	title += " · иниц. %d" % int(hero.get("initiative", 0))
+	if bool(hero.get("is_active", false)):
+		title = "▶ " + title
 	var downed: bool = not bool(hero.get("alive", true)) or not bool(hero.get("conscious", true))
 	column.add_child(_make_label(title, 14, COLOR_MUTED if downed else (COLOR_GOOD if is_local else COLOR_TEXT), true))
 	var cell: Vector2i = hero.get("cell", Vector2i.ZERO)

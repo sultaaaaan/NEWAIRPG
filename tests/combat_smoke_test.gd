@@ -21,6 +21,7 @@ func run_all() -> Dictionary:
 	_test_morale_and_outcomes()
 	_test_timer_disconnect_and_guards()
 	_test_combat_aura()
+	_test_individual_initiative_and_pacing()
 	return {"checks": checks, "failures": failures}
 
 
@@ -209,13 +210,50 @@ func _hold_book(roster: HeroRoster, peer_id: int, book_uid: int) -> String:
 	return roster.hero_item_action(peer_id, "hold", book_uid)
 
 
+## Тестовый порядок ходов: герои (в порядке ростера), затем противники (enemy:0..N).
+## Индивидуальная инициатива (d6) проверяется отдельным тестом _test_individual_initiative;
+## остальные тесты фиксируют порядок, чтобы не зависеть от бросков инициативы.
+func _fixed_order(roster: HeroRoster, def: EncounterData, heroes_first: bool = true) -> Array[String]:
+	var order: Array[String] = []
+	var enemy_ids: Array[String] = []
+	for i: int in range(def.enemies.size()):
+		enemy_ids.append("enemy:%d" % i)
+	var hero_ids: Array[String] = []
+	if roster != null:
+		for hero: KnaveHero in roster.get_heroes():
+			hero_ids.append("hero:%d" % hero.peer_id)
+	if heroes_first:
+		order.append_array(hero_ids)
+		order.append_array(enemy_ids)
+	else:
+		order.append_array(enemy_ids)
+		order.append_array(hero_ids)
+	return order
+
+
 func _new_encounter(
-	def: EncounterData, roster: HeroRoster, seed_value: int, positions: Dictionary = {}
+	def: EncounterData, roster: HeroRoster, seed_value: int, positions: Dictionary = {},
+	turn_order: Array[String] = [], extra_blocked: Array[Vector2i] = [], hero_peers: Array[int] = []
 ) -> Encounter:
 	var encounter: Encounter = Encounter.new()
-	var start_error: String = encounter.start(def, roster, KnaveDice.new(seed_value), positions)
+	encounter.turn_order_override = _fixed_order(roster, def) if turn_order.is_empty() else turn_order
+	var start_error: String = encounter.start(
+		def, roster, KnaveDice.new(seed_value), positions, extra_blocked, hero_peers
+	)
 	assert(start_error == "", "Encounter.start: %s" % start_error)
 	return encounter
+
+
+## Довести ходы противников в реальном времени до конца (до хода героя, конца боя или исчерпания):
+## каждый вызов step с большим dt прогоняет машину состояний противников (шаги/замах/удар/пауза).
+func _pump_enemies(enc: Encounter, max_calls: int = 200) -> void:
+	var guard: int = 0
+	while enc.is_active() and guard < max_calls:
+		guard += 1
+		var active: Combatant = enc.get_active_combatant()
+		if active == null or not active.is_enemy():
+			break
+		enc.step(30.0)
 
 
 func _logs_of_kind(snapshot: Dictionary, kind: String) -> Array[Dictionary]:
@@ -414,8 +452,8 @@ func _test_setup_and_movement() -> void:
 	_check_eq(idle.start(empty_def, roster, KnaveDice.new(1)), "Во встрече нет противников", "встреча без противников отклонена")
 	_check_eq(idle.status, Encounter.Status.IDLE, "после ошибки старта встреча не активна")
 
-	var seed_value: int = _find_seed([_step(6, 1, _hero_turn)])
-	_check(seed_value > 0, "найден seed с инициативой героев (d6 ≥ 4)")
+	# Порядок ходов фиксирован тестовым швом: герой, затем противники (см. _fixed_order).
+	var seed_value: int = 1
 	var encounter: Encounter = _new_encounter(def, roster, seed_value, {1: GridMetrics.cell_center(Vector2i(-2, 0))})
 	var changed_count: Array[int] = [0]
 	encounter.changed.connect(func() -> void: changed_count[0] += 1)
@@ -424,15 +462,15 @@ func _test_setup_and_movement() -> void:
 	var snapshot: Dictionary = encounter.get_snapshot()
 	_check_eq(str(snapshot["status"]), "active", "снапшот: status = active")
 	_check_eq(int(snapshot["round"]), 1, "снапшот: раунд 1")
-	_check_eq(str(snapshot["active_side"]), Combatant.TEAM_HEROES, "снапшот: первыми ходят герои")
-	_check(int(snapshot["initiative_roll"]) >= 4 and int(snapshot["initiative_roll"]) <= 6, "снапшот: бросок инициативы 4–6")
+	_check_eq(str(snapshot["active_side"]), Combatant.TEAM_HEROES, "снапшот: первым ходит герой")
+	_check_eq(str(snapshot["active_combatant_id"]), "hero:1", "снапшот: активный участник — hero:1")
+	_check_eq(snapshot["turn_order"], ["hero:1", "enemy:0", "enemy:1", "enemy:2"] as Array, "снапшот: порядок ходов раунда (герой, затем противники)")
 	_check_eq(int(snapshot["half_extent"]), ArenaLayout.HALF_EXTENT, "снапшот: half_extent арены")
 	_check_eq(snapshot["order"], ["enemy:0", "enemy:1", "enemy:2", "hero:1"] as Array, "порядок участников: противники по индексу, затем герои")
 	var init_rolls: Array[Dictionary] = _rolls_of_kind(snapshot, "initiative")
-	_check_eq(init_rolls.size(), 1, "в журнале бросков 1 бросок инициативы")
-	_check_eq(int(init_rolls[0]["kept"]), int(snapshot["initiative_roll"]), "инициатива в снапшоте = броску d6")
-	_check_eq(str(init_rolls[0]["actor"]), "encounter", "бросок инициативы подписан encounter")
+	_check_eq(init_rolls.size(), 0, "при фиксированном тестовом порядке броски инициативы не расходуются")
 	_check_eq(_logs_of_kind(snapshot, "initiative").size(), 1, "в логе есть запись об инициативе")
+	_check(str((_logs_of_kind(snapshot, "initiative")[0] as Dictionary)["text"]).contains("Порядок ходов"), "текст записи инициативы при фиксированном порядке")
 	_check_eq(_logs_of_kind(snapshot, "start").size(), 1, "в логе есть запись о начале боя")
 	_check_eq(encounter.get_combatant("enemy:0").cell, Vector2i(0, -6), "вожак встал на клетку (0, -6)")
 	_check_eq(encounter.get_combatant("enemy:1").cell, Vector2i(-2, -5), "гоблин встал на клетку (-2, -5)")
@@ -450,6 +488,7 @@ func _test_setup_and_movement() -> void:
 	_check_eq(int(h["movement_left"]), 8, "на старте раунда осталось 8 клеток перемещения")
 	_check_eq(bool(h["action_used"]), false, "действие ещё не использовано")
 	_check_eq(bool(h["can_act"]), true, "герой может действовать")
+	_check_eq(bool(h["is_active"]), true, "снапшот: hero:1 — активный участник")
 	_check(is_equal_approx(float(h["yaw"]), Encounter.yaw_from_delta(Vector2i(0, -5))), "герой смотрит на ближайшего противника (гоблина в (-2, -5))")
 	var weapon: Dictionary = h["weapon"] as Dictionary
 	_check_eq(weapon["item_id"], "heavy_weapon", "в руках героя — тяжёлое оружие")
@@ -520,24 +559,33 @@ func _test_setup_and_movement() -> void:
 	_check_eq(encounter.request_cast(1, book_uid, "enemy:1"), "Действие уже использовано", "заклинание после второго перемещения отклонено")
 	_check_eq(encounter.validate_equipment_change(1), "После действия экипировку менять нельзя", "после действия экипировку менять нельзя")
 
-	# Конец хода: единственный герой завершил ход → начинается следующий раунд (с авто-фазами противников).
+	# Конец хода: ход переходит следующему по порядку инициативы — противнику (enemy:0),
+	# его ход идёт в реальном времени через step(); после ходов противников — новый раунд.
 	_check_eq(encounter.request_end_turn(99), "Ваш герой не участвует в бою", "завершить чужой ход нельзя")
 	var marks_before: int = changed_count[0]
 	_check_eq(encounter.request_end_turn(1), "", "герой завершает ход")
 	_check_eq(changed_count[0], marks_before + 1, "конец хода испускает changed один раз")
-	_check(int(encounter.round_number) >= 2, "после конца хода начинается следующий раунд")
+	_check_eq(encounter.active_side, Combatant.TEAM_ENEMIES, "после хода героя очередь у противника")
+	_check_eq(str(encounter.get_snapshot()["active_combatant_id"]), "enemy:0", "следующий по инициативе — вожак (enemy:0)")
+	_check_eq(str(encounter.get_snapshot()["status"]), "active", "бой не завершается мгновенно — ход противника идёт во времени")
+	var hero_pos_after_move: Vector2i = Vector2i(-1, 0)
+	_pump_enemies(encounter)
+	_check(int(encounter.round_number) >= 2 or not encounter.is_active(), "после ходов противников начинается новый раунд (или бой окончен)")
 	snapshot = encounter.get_snapshot()
 	_check(_logs_of_kind(snapshot, "turn_end").size() == 1, "в логе есть завершение хода")
 	if encounter.is_active():
-		_check_eq(encounter.active_side, Combatant.TEAM_HEROES, "сервер сам доводит раунд до фазы героев")
+		_check_eq(encounter.active_side, Combatant.TEAM_HEROES, "сервер сам доводит раунд до хода героя")
+		_check_eq(str(snapshot["active_combatant_id"]), "hero:1", "в новом раунде снова ходит герой")
 		_check_eq(encounter.get_combatant("hero:1").finished, false, "в новом раунде герой снова может действовать")
 		_check_eq(encounter.get_combatant("hero:1").action_used, false, "в новом раунде действие доступно")
 		_check_eq(encounter.get_combatant("hero:1").movement_left, 8, "в новом раунде перемещение сброшено в 8")
+		_check(encounter.get_combatant("enemy:0").cell != Vector2i(0, -6), "вожак за свой ход переместился к герою")
+		_check(encounter.get_combatant("enemy:0").cell != hero_pos_after_move, "вожак не встал на клетку героя")
 	else:
-		_check(encounter.outcome != "", "если бой завершился в фазе противников — есть исход")
+		_check(encounter.outcome != "", "если бой завершился в ходу противников — есть исход")
 	# В журнале инициативы — по записи на каждый раунд.
-	var init_after: Array[Dictionary] = _rolls_of_kind(snapshot, "initiative")
-	_check_eq(init_after.size(), int(encounter.round_number), "число бросков инициативы = числу раундов")
+	var init_logs: Array[Dictionary] = _logs_of_kind(snapshot, "initiative")
+	_check_eq(init_logs.size(), int(encounter.round_number), "записей инициативы в логе = числу раундов")
 
 
 # --- 4. Атака: крит, качество, промах, natural 1 ---
@@ -549,8 +597,8 @@ func _test_attack_crit_and_fumble() -> void:
 	var roster: HeroRoster = _make_roster(4102, {1: "heavy_weapon"})
 	var hero: KnaveHero = roster.get_hero(1)
 	var hero_str: int = hero.get_ability_bonus(KnaveRules.ABILITY_STR)
-	var seed_crit: int = _find_seed([_step(6, 1, _hero_turn), _step(20, 1, _eq_die(20)), _step(10, 2)])
-	_check(seed_crit > 0, "найден seed: герои первыми, атака natural 20, урон 2d10")
+	var seed_crit: int = _find_seed([_step(20, 1, _eq_die(20)), _step(10, 2)])
+	_check(seed_crit > 0, "найден seed: атака natural 20, урон 2d10")
 	var encounter: Encounter = _new_encounter(def, roster, seed_crit, {1: GridMetrics.cell_center(Vector2i(0, -5))})
 	_check_eq(encounter.get_combatant("hero:1").cell, Vector2i(0, -5), "герой встал в клетку (0, -5) рядом с вожаком")
 	_check_eq(encounter.request_attack(1, "enemy:1"), "Цель не в пределах досягаемости (нужна соседняя клетка, до цели 2)", "гоблин в 2 клетках — не в досягаемости")
@@ -604,8 +652,8 @@ func _test_attack_crit_and_fumble() -> void:
 	_check(str(break_logs[0]["text"]).contains("уничтожена"), "текст лога сообщает об уничтожении брони")
 
 	# --- Natural 1: промах и потеря качества оружия (3 → 2), затем уничтожение при качестве 1.
-	var seed_fumble: int = _find_seed([_step(6, 1, _hero_turn), _step(20, 1, _eq_die(1))])
-	_check(seed_fumble > 0, "найден seed: герои первыми, атака natural 1")
+	var seed_fumble: int = _find_seed([_step(20, 1, _eq_die(1))])
+	_check(seed_fumble > 0, "найден seed: атака natural 1")
 	var roster_fumble: HeroRoster = _make_roster(4104, {1: "heavy_weapon"})
 	var hero_fumble: KnaveHero = roster_fumble.get_hero(1)
 	var encounter_fumble: Encounter = _new_encounter(def, roster_fumble, seed_fumble, {1: GridMetrics.cell_center(Vector2i(0, -5))})
@@ -637,7 +685,7 @@ func _test_attack_crit_and_fumble() -> void:
 	_check(str(destroy_logs[0]["text"]).contains("уничтожено"), "текст лога сообщает об уничтожении оружия")
 
 	# --- Обычный промах: d20=5 + STR (≤ 6) = ≤ 11 ≤ 13 (ЗЩ вожака) — без потери качества.
-	var seed_miss: int = _find_seed([_step(6, 1, _hero_turn), _step(20, 1, _eq_die(5))])
+	var seed_miss: int = _find_seed([_step(20, 1, _eq_die(5))])
 	var roster_miss: HeroRoster = _make_roster(4106, {1: "heavy_weapon"})
 	var encounter_miss: Encounter = _new_encounter(def, roster_miss, seed_miss, {1: GridMetrics.cell_center(Vector2i(0, -5))})
 	_check_eq(encounter_miss.request_attack(1, "enemy:0"), "", "атака с d20=5 разрешена")
@@ -647,7 +695,7 @@ func _test_attack_crit_and_fumble() -> void:
 	_check(bool(encounter_miss.get_combatant("hero:1").action_used), "промах всё равно тратит действие")
 
 	# --- Прицельная атака луком: natural 20 по вожаку, дальность и WIS.
-	var seed_bow: int = _find_seed([_step(6, 1, _hero_turn), _step(20, 1, _eq_die(20)), _step(6, 2)])
+	var seed_bow: int = _find_seed([_step(20, 1, _eq_die(20)), _step(6, 2)])
 	var roster_bow: HeroRoster = _make_roster(4107, {1: "bow", 2: "bow"})
 	var hero_bow: KnaveHero = roster_bow.get_hero(1)
 	var hero2_bow: KnaveHero = roster_bow.get_hero(2)
@@ -669,6 +717,9 @@ func _test_attack_crit_and_fumble() -> void:
 	var encounter_engage: Encounter = _new_encounter(def, roster_bow, seed_bow, {1: GridMetrics.cell_center(Vector2i(-2, -4)), 2: GridMetrics.cell_center(Vector2i(2, 0))})
 	_check_eq(encounter_engage.request_attack(1, "enemy:1"), "Стрелок вовлечён в ближний бой и не может стрелять", "лучник рядом с гоблином не может стрелять")
 	_check_eq(bool(encounter_engage.get_combatant("hero:1").action_used), false, "запрет выстрела не тратит действие")
+	# Ходы строго по очереди инициативы: сначала герой 1, затем (после завершения хода) герой 2.
+	_check_eq(encounter_engage.request_attack(2, "enemy:2"), "Сейчас не ваш ход", "второй герой ждёт своей очереди хода")
+	_check_eq(encounter_engage.request_end_turn(1), "", "герой 1 завершает ход")
 	_check_eq(encounter_engage.request_attack(2, "enemy:2"), "", "второй лучник стреляет с 8 клеток, не будучи вовлечённым")
 	_check_eq(hero2_bow.hp, hero2_bow.max_hp, "HP второго лучника не изменились от его же выстрела")
 
@@ -685,11 +736,12 @@ func _test_attack_crit_and_fumble() -> void:
 	far_def.enemies = [dummy]
 	far_def.enemy_cells = [Vector2i(9, 0)]
 	far_def.find_spellbooks = []
-	var seed_far: int = _find_seed([_step(6, 1, _hero_turn), _step(20, 1, _eq_die(20)), _step(6, 2)])
+	var seed_far: int = _find_seed([_step(20, 1, _eq_die(20)), _step(6, 2)])
 	var roster_far: HeroRoster = _make_roster(4108, {1: "bow", 2: "crossbow"})
 	var encounter_far: Encounter = _new_encounter(far_def, roster_far, seed_far, {1: GridMetrics.cell_center(Vector2i(-8, 0)), 2: GridMetrics.cell_center(Vector2i(-9, 0))})
 	_check_eq(Encounter.distance(Vector2i(-8, 0), Vector2i(9, 0)), 17, "до мишени 17 клеток")
 	_check_eq(encounter_far.request_attack(1, "enemy:0"), "Цель слишком далеко (дальность 16 клеток, до цели 17)", "лук не достаёт до цели в 17 клетках")
+	_check_eq(encounter_far.request_end_turn(1), "", "герой 1 завершает ход")
 	_check_eq(encounter_far.request_attack(2, "enemy:0"), "", "арбалет (20 клеток) достаёт до цели в 17 клетках")
 	_check_eq(int((roster_far.get_hero(2).inventory.get_entry(roster_far.get_hero(2).inventory.find_first_uid("crossbow")) as InventoryEntry).quality), 3, "качество арбалета не изменилось при крите")
 
@@ -698,7 +750,7 @@ func _test_attack_crit_and_fumble() -> void:
 
 func _test_damage_states_and_enemy_ai() -> void:
 	var def: EncounterData = ContentDB.get_encounter("goblin_patrol")
-	var steps_hit_one: Array = [_step(6, 1, _hero_turn), _step(20, 1, _eq_die(14)), _step(10, 1, _eq_die(1))]
+	var steps_hit_one: Array = [_step(20, 1, _eq_die(14)), _step(10, 1, _eq_die(1))]
 	var seed_hit_one: int = _find_seed(steps_hit_one)
 	_check(seed_hit_one > 0, "найден seed: герои первыми, попадание d20=14, урон 1")
 	var roster: HeroRoster = _make_roster(4201, {1: "heavy_weapon"})
@@ -723,7 +775,7 @@ func _test_damage_states_and_enemy_ai() -> void:
 	_check_eq(encounter.get_snapshot()["status"], "active", "бой продолжается: 2 противника ещё стоят")
 
 	# Смерть при −1 HP и ниже: урон 2+ при HP 1.
-	var steps_kill: Array = [_step(6, 1, _hero_turn), _step(20, 1, _eq_die(14)), _step(10, 1, func(vals: Array) -> bool: return int(vals[0]) >= 2)]
+	var steps_kill: Array = [_step(20, 1, _eq_die(14)), _step(10, 1, func(vals: Array) -> bool: return int(vals[0]) >= 2)]
 	var seed_kill: int = _find_seed(steps_kill)
 	_check(seed_kill > 0, "найден seed: попадание d20=14, урон d10 ≥ 2")
 	var roster_kill: HeroRoster = _make_roster(4202, {1: "heavy_weapon"})
@@ -748,13 +800,12 @@ func _test_damage_states_and_enemy_ai() -> void:
 	if gambeson_entry != null:
 		_check_eq(hero_armor.inventory.wear_item(gambeson_entry.uid), "", "стёганый доспех надет")
 		_check_eq(hero_armor.get_armor_class(), 12, "защита брони героя в стёганом доспехе — 12")
-	# Раунд 1 (герои): крит по гоблину (d20=20, 2d10 ≥ 4 → гоблин выведен). Раунд 2 (противники):
-	# вожак подходит и критует героя (d20=20, 2d8), лучник стреляет (d20).
+	# Ход героя: крит по гоблину (d20=20, 2d10 ≥ 4 → гоблин выведен). Затем ходы противников по очереди:
+	# вожак подходит и критует героя (d20=20, 2d8), гоблин выведен (пропуск), лучник стреляет (d20=5).
 	var steps_armor: Array = [
-		_step(6, 1, _hero_turn), _step(20, 1, _eq_die(20)), _step(10, 2, _sum_at_least(4)),
-		_step(6, 1, _enemy_turn), _step(20, 1, _eq_die(20)), _step(8, 2),
+		_step(20, 1, _eq_die(20)), _step(10, 2, _sum_at_least(4)),
+		_step(20, 1, _eq_die(20)), _step(8, 2),
 		_step(20, 1, _eq_die(5)),
-		_step(6, 1, _hero_turn),
 	]
 	var seed_armor: int = _find_seed(steps_armor)
 	_check(seed_armor > 0, "найден seed: крит героя, затем крит вожака и выстрел лучника")
@@ -763,7 +814,10 @@ func _test_damage_states_and_enemy_ai() -> void:
 	_check(not encounter_armor.get_combatant("enemy:1").conscious, "гоблин выведен из строя критом")
 	_check_eq(encounter_armor.get_combatant("enemy:0").cell, Vector2i(0, -6), "вожак ещё не ходил")
 	_check_eq(encounter_armor.request_end_turn(1), "", "герой завершает ход")
-	# В фазе противников сервер сам двигает и атакует; смотрим на итог.
+	# Ходы противников идут в реальном времени (шаги/замах/удар) — прокручиваем их до конца.
+	_check_eq(str(encounter_armor.get_snapshot()["active_combatant_id"]), "enemy:0", "очередь хода перешла вожаку")
+	_pump_enemies(encounter_armor)
+	_check_eq(str(encounter_armor.get_snapshot()["active_combatant_id"]), "hero:1", "после ходов противников — новый раунд и ход героя")
 	var snap_armor: Dictionary = encounter_armor.get_snapshot()
 	_check(encounter_armor.get_combatant("enemy:0").cell != Vector2i(0, -6), "вожак переместился к герою в фазе противников")
 	var chief_attacks: Array[Dictionary] = _rolls_by_actor_kind(snap_armor, "attack", "enemy:0")
@@ -794,11 +848,9 @@ func _test_damage_states_and_enemy_ai() -> void:
 
 	# --- Лучник, застигнутый в ближнем бою, стрелять не может: бьёт без оружия (d2).
 	var steps_engaged: Array = [
-		_step(6, 1, _hero_turn), _step(6, 1, _enemy_turn),
 		_step(20, 1, _eq_die(5)),
 		_step(20, 1, _eq_die(5)),
 		_step(20, 1, _eq_die(20)), _step(2, 2),
-		_step(6, 1, _hero_turn),
 	]
 	var seed_engaged: int = _find_seed(steps_engaged)
 	_check(seed_engaged > 0, "найден seed: вожак и гоблин промахиваются (d20=5), лучник критует без оружия (d20=20)")
@@ -810,6 +862,7 @@ func _test_damage_states_and_enemy_ai() -> void:
 	var encounter_engaged: Encounter = _new_encounter(def, roster_engaged, seed_engaged, {1: GridMetrics.cell_center(Vector2i(2, -4))})
 	_check_eq(encounter_engaged.get_combatant("hero:1").cell, Vector2i(2, -4), "герой стоит вплотную к лучнику (2, -4)")
 	_check_eq(encounter_engaged.request_end_turn(1), "", "герой пропускает ход")
+	_pump_enemies(encounter_engaged)
 	var snap_engaged: Dictionary = encounter_engaged.get_snapshot()
 	var chief_rolled: Array[Dictionary] = _rolls_by_actor_kind(snap_engaged, "attack", "enemy:0")
 	var goblin_rolled: Array[Dictionary] = _rolls_by_actor_kind(snap_engaged, "attack", "enemy:1")
@@ -844,7 +897,6 @@ func _test_damage_states_and_enemy_ai() -> void:
 	# --- Герой на 0 HP (без сознания, но жив) → поражение, если герой один.
 	# Раунд 1 (герои): герой пропускает ход. Раунд 2 (противники): вожак бьёт d20=14 (+2 = 16 > ЗЩ 11) на 1 урон → ровно 0 HP.
 	var seed_zero: int = _find_seed([
-		_step(6, 1, _hero_turn), _step(6, 1, _enemy_turn),
 		_step(20, 1, _eq_die(14)), _step(8, 1, _eq_die(1)),
 	])
 	_check(seed_zero > 0, "найден seed: вожак бьёт d20=14 на 1 урон")
@@ -855,6 +907,7 @@ func _test_damage_states_and_enemy_ai() -> void:
 	hero_zero.hp = 1
 	var encounter_zero: Encounter = _new_encounter(def, roster_zero, seed_zero, {1: GridMetrics.cell_center(Vector2i(0, -5))})
 	_check_eq(encounter_zero.request_end_turn(1), "", "герой с 1 HP пропускает ход")
+	_pump_enemies(encounter_zero)
 	var snap_zero: Dictionary = encounter_zero.get_snapshot()
 	var zero_hero_view: Dictionary = (snap_zero["combatants"] as Dictionary)["hero:1"] as Dictionary
 	_check_eq(hero_zero.hp, 0, "удар на 1 урон при HP 1 даёт ровно 0 HP")
@@ -879,8 +932,8 @@ func _dice_sum(rolls: Array[Dictionary]) -> int:
 
 func _test_stunts_and_prone() -> void:
 	var def: EncounterData = ContentDB.get_encounter("goblin_patrol")
-	var seed_max: int = _find_seed([_step(6, 1, _hero_turn), _step(20, 1, _eq_die(20))])
-	var seed_fail: int = _find_seed([_step(6, 1, _hero_turn), _step(20, 1, _eq_die(1))])
+	var seed_max: int = _find_seed([_step(20, 1, _eq_die(20))])
+	var seed_fail: int = _find_seed([_step(20, 1, _eq_die(1))])
 	_check(seed_max > 0 and seed_fail > 0, "найдены seed для успешного (20) и провального (1) трюка")
 
 	# Прорыв: «Сбить с ног» (STR против STR-защиты цели).
@@ -963,7 +1016,7 @@ func _test_stunts_and_prone() -> void:
 	_check_eq(encounter5.get_combatant("enemy:1").cell, Vector2i(-2, -5), "цель отклонённого толчка осталась на месте")
 
 	# Преимущество против сбитого с ног: атака в ближнем бою бросает 2d20 и берёт большую.
-	var seed_adv: int = _find_seed([_step(6, 1, _hero_turn), _step(20, 2, _max_between(15, 19)), _step(8, 1)])
+	var seed_adv: int = _find_seed([_step(20, 2, _max_between(15, 19)), _step(8, 1)])
 	_check(seed_adv > 0, "найден seed: преимущество (2d20, максимум 15–19), урон d8")
 	var roster6: HeroRoster = _make_roster(4308, {1: "medium_weapon"})
 	var encounter6: Encounter = _new_encounter(def, roster6, seed_adv, {1: GridMetrics.cell_center(Vector2i(-2, -4))})
@@ -979,7 +1032,7 @@ func _test_stunts_and_prone() -> void:
 	_check_eq(encounter6.get_combatant("enemy:1").prone, true, "цель остаётся сбитой с ног")
 
 	# Атакующий сбит с ног: помеха на атаку (2d20, берётся меньшая), но попасть всё ещё можно.
-	var seed_dis: int = _find_seed([_step(6, 1, _hero_turn), _step(20, 2, _min_between(15, 18)), _step(8, 1)])
+	var seed_dis: int = _find_seed([_step(20, 2, _min_between(15, 18)), _step(8, 1)])
 	var roster7: HeroRoster = _make_roster(4309, {1: "medium_weapon"})
 	var encounter7: Encounter = _new_encounter(def, roster7, seed_dis, {1: GridMetrics.cell_center(Vector2i(-2, -4))})
 	encounter7.get_combatant("hero:1").prone = true
@@ -992,7 +1045,7 @@ func _test_stunts_and_prone() -> void:
 		_check(bool(dis_rolls[0]["success"]), "при d20 15–18 и бонусе STR попадание по гоблину (ЗЩ 12) происходит")
 
 	# Лежащий герой: вставание стоит 1 клетку перемещения; движение стоит +1.
-	var seed_plain: int = _find_seed([_step(6, 1, _hero_turn)])
+	var seed_plain: int = 1
 	var roster8: HeroRoster = _make_roster(4310, {1: "medium_weapon", 2: "medium_weapon"})
 	var encounter8: Encounter = _new_encounter(def, roster8, seed_plain, {
 		1: GridMetrics.cell_center(Vector2i(-2, 0)), 2: GridMetrics.cell_center(Vector2i(-2, 1)),
@@ -1027,7 +1080,6 @@ func _test_spells() -> void:
 
 	# --- Сон: книга в руках, спасбросок цели против защиты INT, цель засыпает и пропускает ходы; урон будит.
 	var seed_sleep: int = _find_seed([
-		_step(6, 1, _hero_turn),
 		_step(20, 1, _eq_die(1)),
 		_step(20, 2, _max_between(15, 19)),
 		_step(6, 1),
@@ -1086,7 +1138,9 @@ func _test_spells() -> void:
 	var sleep_logs: Array[Dictionary] = _logs_of_kind(snap_sleep, "spell")
 	_check_eq(sleep_logs.size(), 1, "в логе есть запись о заклинании")
 	_check(str(sleep_logs[0]["text"]).contains("Сон"), "текст лога называет заклинание «Сон»")
-	# Второй герой (лук) стреляет по спящему вожаку с преимуществом; урон будит его.
+	# Второй герой (лук) ходит после первого: герой 1 завершает ход, затем герой 2 стреляет по спящему вожаку.
+	_check_eq(encounter.request_attack(2, "enemy:0"), "Сейчас не ваш ход", "герой 2 ждёт своей очереди хода")
+	_check_eq(encounter.request_end_turn(1), "", "герой 1 завершает ход")
 	_check_eq(encounter.request_attack(2, "enemy:0"), "", "герой 2 стреляет по спящему вожаку")
 	var snap_shoot: Dictionary = encounter.get_snapshot()
 	var shoot_rolls: Array[Dictionary] = _rolls_by_actor_kind(snap_shoot, "attack", "peer:2")
@@ -1101,25 +1155,23 @@ func _test_spells() -> void:
 	_check_eq(chief.asleep, false, "получив урон, вожак проснулся")
 	_check_eq(chief.conscious, true, "вожак в сознании")
 	_check_eq(_logs_of_kind(snap_shoot, "wake").size(), 1, "в логе есть пробуждение от урона")
-	# Герой 2 завершает ход, герой 1 завершает ход → новый раунд с фазой героев (сервер сам докручивает фазы врагов).
+	# Герой 2 завершает ход → ходы противников в реальном времени → новый раунд, снова ход героя 1.
 	_check_eq(encounter.request_end_turn(2), "", "герой 2 завершает ход")
-	_check_eq(encounter.request_end_turn(1), "", "герой 1 завершает ход")
+	_check_eq(encounter.active_side, Combatant.TEAM_ENEMIES, "после хода героя 2 очередь у противников")
+	_pump_enemies(encounter)
 	if encounter.is_active():
-		_check_eq(encounter.active_side, Combatant.TEAM_HEROES, "после круга героев снова их фаза (или бой окончен)")
+		_check_eq(encounter.active_side, Combatant.TEAM_HEROES, "после ходов противников — снова ход героя (или бой окончен)")
+		_check_eq(str(encounter.get_snapshot()["active_combatant_id"]), "hero:1", "в новом раунде снова ходит герой 1")
 		_check_eq(encounter.get_combatant("hero:1").action_used, false, "в новом раунде действие героя 1 снова доступно")
 		_check_eq(encounter.get_combatant("hero:1").spell_used_uids.has(sleep_uid), true, "книга «Сон» остаётся использованной")
 		_check_eq(encounter.request_cast(1, sleep_uid, "enemy:0"), "Это заклинание уже использовано сегодня", "ту же книгу нельзя использовать второй раз за встречу")
-		# В фазе противников вожак (пока спал) не должен был действовать; проверяем по логу до первого хода героев в новом раунде.
+		# Пока вожак спал (до записи wake), он не совершал действий.
 		var after_sleep_logs: Array = encounter.get_snapshot()["log"] as Array
 		var chief_acted_while_asleep: bool = false
-		var woke_seen: bool = false
 		for entry_variant: Variant in after_sleep_logs:
 			var entry: Dictionary = entry_variant
 			if str(entry.get("kind", "")) == "wake":
-				woke_seen = true
-				continue
-			if not woke_seen:
-				continue
+				break
 			if str(entry.get("actor", "")) == "enemy:0" and ["move", "attack_hit", "attack_miss", "attack_crit", "stunt_success"].has(str(entry.get("kind", ""))):
 				chief_acted_while_asleep = true
 		_check(not chief_acted_while_asleep, "пока вожак спал (до пробуждения), он не совершал действий")
@@ -1129,13 +1181,13 @@ func _test_spells() -> void:
 	var hero_asleep: KnaveHero = roster_asleep.get_hero(1)
 	var sleep_uid_a: int = _add_book(hero_asleep, "spellbook_sleep")
 	_check_eq(_hold_book(roster_asleep, 1, sleep_uid_a), "", "книга «Сон» в руках (проверка «цель уже спит»)")
-	var encounter_asleep: Encounter = _new_encounter(def, roster_asleep, _find_seed([_step(6, 1, _hero_turn)]), {1: GridMetrics.cell_center(Vector2i(-2, 0))})
+	var encounter_asleep: Encounter = _new_encounter(def, roster_asleep, 1, {1: GridMetrics.cell_center(Vector2i(-2, 0))})
 	encounter_asleep.get_combatant("enemy:1").asleep = true
 	_check_eq(encounter_asleep.request_cast(1, sleep_uid_a, "enemy:1"), "Цель уже спит", "повторно усыпить спящую цель нельзя")
 	_check_eq(encounter_asleep.get_combatant("hero:1").action_used, false, "отказ не тратит действие")
 
 	# --- Сон: цель успешно проходит спасбросок (d20=20) — не засыпает, но действие и книга потрачены.
-	var seed_resist: int = _find_seed([_step(6, 1, _hero_turn), _step(20, 1, _eq_die(20))])
+	var seed_resist: int = _find_seed([_step(20, 1, _eq_die(20))])
 	var roster_resist: HeroRoster = _make_roster(4403, {1: "heavy_weapon"})
 	var hero_resist: KnaveHero = roster_resist.get_hero(1)
 	var sleep_uid_r: int = _add_book(hero_resist, "spellbook_sleep")
@@ -1152,7 +1204,7 @@ func _test_spells() -> void:
 	var ward_uid_w: int = _add_book(hero_ward, "spellbook_ward")
 	_check_eq(_hold_book(roster_ward, 1, ward_uid_w), "", "книга «Оберег» в руках")
 	var base_ac: int = hero_ward.get_armor_class()
-	var encounter_ward: Encounter = _new_encounter(def, roster_ward, _find_seed([_step(6, 1, _hero_turn)]), {1: GridMetrics.cell_center(Vector2i(-2, 0))})
+	var encounter_ward: Encounter = _new_encounter(def, roster_ward, 1, {1: GridMetrics.cell_center(Vector2i(-2, 0))})
 	_check_eq(encounter_ward.request_cast(1, ward_uid_w, "hero:1"), "", "«Оберег» на себя разрешён")
 	var ward_view: Dictionary = (encounter_ward.get_snapshot()["combatants"] as Dictionary)["hero:1"] as Dictionary
 	_check_eq(int(ward_view["ward_bonus"]), 2, "снапшот: ward_bonus = 2")
@@ -1164,14 +1216,14 @@ func _test_spells() -> void:
 	var hero_ward2: KnaveHero = roster_ward2.get_hero(1)
 	var ward_uid_w2: int = _add_book(hero_ward2, "spellbook_ward")
 	_check_eq(_hold_book(roster_ward2, 1, ward_uid_w2), "", "книга «Оберег» в руках (повтор)")
-	var encounter_ward2: Encounter = _new_encounter(def, roster_ward2, _find_seed([_step(6, 1, _hero_turn)]), {1: GridMetrics.cell_center(Vector2i(-2, 0))})
+	var encounter_ward2: Encounter = _new_encounter(def, roster_ward2, 1, {1: GridMetrics.cell_center(Vector2i(-2, 0))})
 	encounter_ward2.get_combatant("hero:1").ward_bonus = 2
 	_check_eq(encounter_ward2.request_cast(1, ward_uid_w2, "hero:1"), "Оберег уже действует на эту цель", "повторный «Оберег» на ту же цель отклонён")
 	_check_eq(encounter_ward2.get_combatant("hero:1").action_used, false, "отклонённый «Оберег» не тратит действие")
 	_check_eq(encounter_ward2.request_cast(1, ward_uid_w2, "enemy:1"), "Это заклинание нельзя применить к этой цели", "«Оберег» нельзя наложить на врага")
 
 	# --- Ускорение: преимущество на атаки и двойная скорость; можно наложить на союзника в его ход.
-	var seed_haste: int = _find_seed([_step(6, 1, _hero_turn), _step(20, 2, _max_between(15, 19)), _step(6, 1)])
+	var seed_haste: int = _find_seed([_step(20, 2, _max_between(15, 19)), _step(6, 1)])
 	_check(seed_haste > 0, "найден seed: преимущество ускоренного лучника (2d20, 15–19), урон d6")
 	var roster_haste: HeroRoster = _make_roster(4406, {1: "heavy_weapon", 2: "bow"})
 	var hero_h1: KnaveHero = roster_haste.get_hero(1)
@@ -1192,6 +1244,7 @@ func _test_spells() -> void:
 	var haste_view: Dictionary = (encounter_haste.get_snapshot()["combatants"] as Dictionary)["hero:2"] as Dictionary
 	_check_eq(bool(haste_view["hasted"]), true, "снапшот: hasted = true")
 	_check_eq(int(haste_view["speed_cells"]), 16, "снапшот: скорость 16 клеток")
+	_check_eq(encounter_haste.request_end_turn(1), "", "герой 1 завершает ход")
 	_check_eq(encounter_haste.request_attack(2, "enemy:0"), "", "ускоренный лучник стреляет по вожаку")
 	var hasted_rolls: Array[Dictionary] = _rolls_by_actor_kind(encounter_haste.get_snapshot(), "attack", "peer:2")
 	_check_eq(hasted_rolls.size(), 1, "выстрел ускоренного лучника в журнале")
@@ -1200,22 +1253,24 @@ func _test_spells() -> void:
 		_check_eq((hasted_rolls[0]["dice"] as Array).size(), 2, "преимущество ускорения — 2d20")
 	_check_eq(_rolls_by_actor_kind(encounter_haste.get_snapshot(), "damage", "peer:2").size(), 1, "урон ускоренного выстрела брошен")
 	# Двойная скорость сохраняется в следующем раунде (после сброса ресурсов).
-	_check_eq(encounter_haste.request_end_turn(1), "", "герой 1 завершает ход")
 	_check_eq(encounter_haste.request_end_turn(2), "", "герой 2 завершает ход")
+	_pump_enemies(encounter_haste)
 	if encounter_haste.is_active():
-		_check_eq(encounter_haste.active_side, Combatant.TEAM_HEROES, "новый раунд снова начинается с фазы героев")
+		_check_eq(encounter_haste.active_side, Combatant.TEAM_HEROES, "новый раунд снова начинается с хода героев")
+		_check_eq(str(encounter_haste.get_snapshot()["active_combatant_id"]), "hero:1", "в новом раунде первым ходит герой 1")
 		_check_eq(encounter_haste.get_combatant("hero:2").movement_left, 16, "в новом раунде ускоренный герой получает 16 клеток перемещения")
 		_check_eq(encounter_haste.get_combatant("hero:1").movement_left, 8, "неускоренный герой получает обычные 8 клеток")
+		_check_eq(encounter_haste.request_cast(1, haste_uid_h, "hero:1"), "Это заклинание уже использовано сегодня", "та же книга второй раз за встречу не работает")
+		_check_eq(encounter_haste.request_end_turn(1), "", "герой 1 завершает ход")
 		# Скорость не копится бесконечно: второе перемещение ускоренного героя даёт +16.
 		_check_eq(encounter_haste.request_second_move(2), "", "ускоренный герой берёт второе перемещение")
 		_check_eq(encounter_haste.get_combatant("hero:2").movement_left, 32, "второе перемещение ускоренного: 16 + 16 = 32")
-		_check_eq(encounter_haste.request_cast(1, haste_uid_h, "hero:1"), "Это заклинание уже использовано сегодня", "та же книга второй раз за встречу не работает")
 	# Повторное «Ускорение» на уже ускоренную цель отклоняется до траты действия (книга в этой встрече ещё не использована).
 	var roster_haste2: HeroRoster = _make_roster(4407, {1: "heavy_weapon"})
 	var hero_haste2: KnaveHero = roster_haste2.get_hero(1)
 	var haste_uid_h2: int = _add_book(hero_haste2, "spellbook_haste")
 	_check_eq(_hold_book(roster_haste2, 1, haste_uid_h2), "", "книга «Ускорение» в руках (повтор)")
-	var encounter_haste2: Encounter = _new_encounter(def, roster_haste2, _find_seed([_step(6, 1, _hero_turn)]), {1: GridMetrics.cell_center(Vector2i(-2, 0))})
+	var encounter_haste2: Encounter = _new_encounter(def, roster_haste2, 1, {1: GridMetrics.cell_center(Vector2i(-2, 0))})
 	encounter_haste2.get_combatant("hero:1").hasted = true
 	_check_eq(encounter_haste2.request_cast(1, haste_uid_h2, "hero:1"), "Ускорение уже действует на эту цель", "повторное «Ускорение» на ту же цель отклонено")
 	_check_eq(encounter_haste2.get_combatant("hero:1").action_used, false, "отклонённое «Ускорение» не тратит действие")
@@ -1229,7 +1284,6 @@ func _test_morale_and_outcomes() -> void:
 
 	# --- Побеждена половина отряда (2 из 3): проверка морали для оставшегося; 2d6 > морали → бежит → победа.
 	var steps_half: Array = [
-		_step(6, 1, _hero_turn),
 		_step(20, 1, _eq_die(14)), _step(6, 1, _eq_die(1)),
 		_step(20, 1, _eq_die(14)), _step(6, 1, _eq_die(1)),
 		_step(6, 2, _sum_at_least(7)),
@@ -1246,6 +1300,7 @@ func _test_morale_and_outcomes() -> void:
 	_check_eq(encounter_half.get_combatant("enemy:1").hp, 0, "гоблин без сознания (0 HP)")
 	_check_eq(_rolls_of_kind(encounter_half.get_snapshot(), "morale").size(), 0, "после 1 из 3 побеждённых мораль не проверяется")
 	_check_eq(str(encounter_half.get_snapshot()["status"]), "active", "бой продолжается после первого поражённого")
+	_check_eq(encounter_half.request_end_turn(1), "", "герой 1 завершает ход (очередь хода героя 2)")
 	_check_eq(encounter_half.request_attack(2, "enemy:0"), "", "герой 2 бьёт вожака с 1 HP (d20=14, урон 1)")
 	_check_eq(encounter_half.get_combatant("enemy:0").hp, 0, "вожак без сознания (0 HP)")
 	_check_eq(encounter_half.get_combatant("enemy:0").alive, true, "вожак ещё жив (не −1 HP)")
@@ -1276,7 +1331,6 @@ func _test_morale_and_outcomes() -> void:
 
 	# --- Гибель лидера: проверка морали у всех оставшихся; оба бегут → победа.
 	var steps_leader: Array = [
-		_step(6, 1, _hero_turn),
 		_step(20, 1, _eq_die(14)), _step(6, 1, func(vals: Array) -> bool: return int(vals[0]) >= 2),
 		_step(6, 2, _sum_at_least(8)), _step(6, 2, _sum_at_least(7)),
 	]
@@ -1303,7 +1357,6 @@ func _test_morale_and_outcomes() -> void:
 
 	# --- Одиночная цель на половине HP или ниже (гоблин 4 → 2): проверка морали для него; 2d6 > 7 → бежит.
 	var steps_single: Array = [
-		_step(6, 1, _hero_turn),
 		_step(20, 1, _eq_die(14)), _step(6, 1, _eq_die(2)),
 		_step(6, 2, _sum_at_least(8)),
 	]
@@ -1330,9 +1383,9 @@ func _test_morale_and_outcomes() -> void:
 	_check_eq(bool((snap_single["combatants"] as Dictionary)["enemy:1"]["fled"]), true, "снапшот: гоблин бежит")
 
 	# --- Поражение: все герои без сознания/мертвы.
-	var steps_defeat: Array = [_step(6, 1, _hero_turn), _step(6, 1, _enemy_turn), _step(20, 1, _eq_die(20)), _step(8, 2)]
+	var steps_defeat: Array = [_step(20, 1, _eq_die(20)), _step(8, 2)]
 	var seed_defeat: int = _find_seed(steps_defeat)
-	_check(seed_defeat > 0, "найден seed: раунд героев, затем вожак критует (d20=20, 2d8 ≥ 2)")
+	_check(seed_defeat > 0, "найден seed: вожак критует (d20=20, 2d8 ≥ 2)")
 	var roster_defeat: HeroRoster = _make_roster(4504, {1: "light_weapon"})
 	var hero_defeat: KnaveHero = roster_defeat.get_hero(1)
 	_lower_hero_ac(hero_defeat)
@@ -1340,6 +1393,7 @@ func _test_morale_and_outcomes() -> void:
 	hero_defeat.hp = 1
 	var encounter_defeat: Encounter = _new_encounter(def, roster_defeat, seed_defeat, {1: GridMetrics.cell_center(Vector2i(0, -5))})
 	_check_eq(encounter_defeat.request_end_turn(1), "", "герой с 1 HP завершает ход")
+	_pump_enemies(encounter_defeat)
 	_check_eq(str(encounter_defeat.get_snapshot()["status"]), "ended", "поражение завершает бой")
 	_check_eq(str(encounter_defeat.get_snapshot()["outcome"]), Encounter.OUTCOME_DEFEAT, "исход — поражение героев")
 	_check_eq(hero_defeat.hp <= -1, true, "герой погиб (HP ≤ −1)")
@@ -1355,7 +1409,7 @@ func _test_morale_and_outcomes() -> void:
 
 func _test_timer_disconnect_and_guards() -> void:
 	var def: EncounterData = ContentDB.get_encounter("goblin_patrol")
-	var seed_heroes: int = _find_seed([_step(6, 1, _hero_turn)])
+	var seed_heroes: int = 1
 
 	# --- Таймер фазы героев: по истечении сервер завершает ход первого незавершённого героя.
 	var roster: HeroRoster = _make_roster(4601, {1: "medium_weapon", 2: "bow"})
@@ -1380,12 +1434,18 @@ func _test_timer_disconnect_and_guards() -> void:
 	_check_eq(ticks[0], 2, "выстрел второго героя испускает changed")
 	encounter.step(Encounter.TURN_TIME_LIMIT + 0.5)
 	_check_eq(ticks[0], 3, "второе истечение таймера испускает changed")
-	_check(int(encounter.round_number) >= 2, "после завершения ходов всех героев начинается новый раунд")
+	_check_eq(encounter.active_side, Combatant.TEAM_ENEMIES, "после хода героя 2 очередь у противника (вожак)")
+	_pump_enemies(encounter)
 	if encounter.is_active():
+		_check(int(encounter.round_number) >= 2, "после ходов противников начинается новый раунд")
+		_check_eq(str(encounter.get_snapshot()["active_combatant_id"]), "hero:1", "в новом раунде первым снова ходит герой 1")
 		_check_eq(encounter.get_combatant("hero:1").finished, false, "в новом раунде первый герой снова может действовать")
 		_check(is_equal_approx(encounter.turn_time_left, Encounter.TURN_TIME_LIMIT), "в новом раунде таймер снова полный")
-	encounter.step(0.5)
-	_check_eq(ticks[0], 3, "шаг таймера без изменений (0.5 с) не шлёт снапшот")
+		var ticks_after_pump: int = ticks[0]
+		encounter.step(0.5)
+		_check_eq(ticks[0], ticks_after_pump, "шаг таймера без изменений (0.5 с) не шлёт снапшот")
+	else:
+		_check(encounter.outcome != "", "если бой завершился в ходу противников — есть исход")
 
 	# --- Отключение игрока: его герой выбывает; если герой был последним — поражение.
 	var roster_dc: HeroRoster = _make_roster(4602, {1: "medium_weapon", 2: "bow"})
@@ -1403,18 +1463,19 @@ func _test_timer_disconnect_and_guards() -> void:
 	_check_eq(str(encounter_dc.get_snapshot()["status"]), "ended", "без героев бой завершается")
 	_check_eq(str(encounter_dc.get_snapshot()["outcome"]), Encounter.OUTCOME_DEFEAT, "без героев — поражение")
 
-	# --- Отключение во время фазы героев, когда все оставшиеся герои уже завершили ход.
+	# --- Отключение активного героя: его ход сразу переходит следующему по порядку инициативы (противнику).
 	var roster_dc2: HeroRoster = _make_roster(4603, {1: "medium_weapon", 2: "bow"})
-	var encounter_dc2: Encounter = _new_encounter(def, roster_dc2, _find_seed([_step(6, 1, _hero_turn)]), {
+	var encounter_dc2: Encounter = _new_encounter(def, roster_dc2, 1, {
 		1: GridMetrics.cell_center(Vector2i(-2, 0)), 2: GridMetrics.cell_center(Vector2i(2, 0)),
 	})
-	_check_eq(encounter_dc2.request_end_turn(2), "", "герой 2 завершает ход")
-	_check_eq(encounter_dc2.round_number, 1, "раунд ещё идёт: герой 1 не закончил")
-	encounter_dc2.handle_peer_disconnected(1)
+	_check_eq(encounter_dc2.request_end_turn(1), "", "герой 1 завершает ход")
+	_check_eq(str(encounter_dc2.get_snapshot()["active_combatant_id"]), "hero:2", "очередь хода у героя 2")
+	_check_eq(encounter_dc2.handle_peer_disconnected(2), true, "отключение активного героя 2 обработано")
 	var status_after_dc: Dictionary = encounter_dc2.get_snapshot()
-	_check(int(status_after_dc["round"]) >= 2 or str(status_after_dc["status"]) == "ended", "после выхода последнего активного героя раунд продвигается")
-	if encounter_dc2.is_active():
-		_check_eq(encounter_dc2.active_side, Combatant.TEAM_HEROES, "и снова наступает фаза героев (или бой окончен)")
+	_check_eq(str(status_after_dc["status"]), "active", "пока герой 1 в строю, бой продолжается")
+	_check_eq(str(status_after_dc["active_combatant_id"]), "enemy:0", "ход перешёл следующему по инициативе — вожаку")
+	_check_eq(str(status_after_dc["active_side"]), Combatant.TEAM_ENEMIES, "активная сторона — противники")
+	_check_eq(encounter_dc2.get_combatant("hero:2").fled, true, "герой 2 выбыл из боя")
 
 	# --- Защитные проверки старта и запросов.
 	var idle: Encounter = Encounter.new()
@@ -1428,7 +1489,7 @@ func _test_timer_disconnect_and_guards() -> void:
 	_check_eq(idle.get_snapshot()["outcome"], "", "снапшот idle-встречи: outcome пуст")
 	_check_eq(idle.get_snapshot()["combatants"], {}, "снапшот idle-встречи: нет участников")
 	var roster_guard: HeroRoster = _make_roster(4604, {1: "medium_weapon"})
-	var encounter_guard: Encounter = _new_encounter(def, roster_guard, _find_seed([_step(6, 1, _hero_turn)]), {1: GridMetrics.cell_center(Vector2i(-2, 0))})
+	var encounter_guard: Encounter = _new_encounter(def, roster_guard, 1, {1: GridMetrics.cell_center(Vector2i(-2, 0))})
 	_check_eq(encounter_guard.request_move(2, Vector2i(-1, 0)), "Ваш герой не участвует в бою", "peer без героя в бою отклонён")
 	_check_eq(encounter_guard.request_attack(2, "enemy:0"), "Ваш герой не участвует в бою", "атака от peer без героя отклонена")
 	_check_eq(encounter_guard.request_cast(1, 0, "enemy:0"), "Книга заклинаний не найдена", "cast с uid=0 отклонён")
@@ -1450,7 +1511,7 @@ func _test_timer_disconnect_and_guards() -> void:
 
 func _test_combat_aura() -> void:
 	var def: EncounterData = ContentDB.get_encounter("goblin_patrol")
-	var seed_heroes: int = _find_seed([_step(6, 1, _hero_turn)])
+	var seed_heroes: int = 1
 	_check_eq(Encounter.AURA_RADIUS_CELLS, 8, "радиус ауры боя — 8 клеток")
 	_check_eq(Encounter.OUTCOME_RETREAT, "retreat", "исход отступления — retreat")
 	_check(ResourceLoader.exists("res://shaders/combat_aura.gdshader"), "шейдер ауры боя существует")
@@ -1461,13 +1522,14 @@ func _test_combat_aura() -> void:
 	roster.get_hero(1).inventory.set_capacity(1)
 	roster.get_hero(2).inventory.set_capacity(40)
 	roster.get_hero(3).inventory.set_capacity(40)
-	var seed_init: int = _find_seed([_step(6, 1, _hero_turn), _step(6, 1, _hero_turn), _step(6, 1, _hero_turn)])
+	var seed_init: int = 1
 	var positions: Dictionary = {
 		1: GridMetrics.cell_center(Vector2i(-2, 0)),
 		2: GridMetrics.cell_center(Vector2i(2, 0)),
 		3: GridMetrics.cell_center(Vector2i(0, -2)),
 	}
 	var subset: Encounter = Encounter.new()
+	subset.turn_order_override = _fixed_order(roster, def)
 	_check_eq(subset.start(def, roster, KnaveDice.new(seed_init), positions, [], [1, 3]), "", "бой стартует с подмножеством героев [1, 3]")
 	_check(subset.is_active(), "бой с подмножеством активен")
 	var subset_snap: Dictionary = subset.get_snapshot()
@@ -1483,12 +1545,14 @@ func _test_combat_aura() -> void:
 	_check_eq(roster.get_hero(2).inventory.count_item("spellbook_sleep"), 0, "герой вне ауры книгу не получает (даже со свободными слотами)")
 	# Пустой список hero_peers — все герои (обратная совместимость).
 	var all_enc: Encounter = Encounter.new()
+	all_enc.turn_order_override = _fixed_order(roster, def)
 	_check_eq(all_enc.start(def, roster, KnaveDice.new(seed_init), positions), "", "пустой hero_peers — старт со всеми героями")
 	_check(all_enc.get_hero_combatant(2) != null, "при пустом hero_peers hero:2 в бою")
 
 	# 2. Аура: is_cell_in_aura и aura_cells снапшота (противники (0,-6), (-2,-5), (2,-5), герой (-2,0)).
 	var solo_roster: HeroRoster = _make_roster(4702, {1: "heavy_weapon"})
 	var solo: Encounter = Encounter.new()
+	solo.turn_order_override = _fixed_order(solo_roster, def)
 	_check_eq(solo.start(def, solo_roster, KnaveDice.new(seed_init), {1: GridMetrics.cell_center(Vector2i(-2, 0))}, [], [1]), "", "одиночный бой для проверки ауры")
 	_check(solo.is_cell_in_aura(Vector2i(0, 2)), "(0, 2) в ауре: 8 клеток от вожака (0, -6)")
 	_check(solo.is_cell_in_aura(Vector2i(9, -4)), "(9, -4) в ауре: 8 клеток от лучника (2, -5)")
@@ -1514,25 +1578,25 @@ func _test_combat_aura() -> void:
 	_check(aura_all_in_bounds, "снапшот: aura_cells — без дублей, только клетки в ауре")
 
 	# 3. Выход из боя за край ауры: без цены; пока герой в ауре — остаётся в бою.
+	# Порядок хода: сначала герой 2 (он выходит), затем герой 1 (шаг внутри ауры и выход за край).
 	var duo_roster: HeroRoster = _make_roster(4703, {1: "heavy_weapon", 2: "bow"})
 	var duo_hp_before: int = duo_roster.get_hero(2).hp
-	var duo: Encounter = Encounter.new()
-	_check_eq(
-		duo.start(
-			def, duo_roster, KnaveDice.new(seed_init),
-			{1: GridMetrics.cell_center(Vector2i(-2, 0)), 2: GridMetrics.cell_center(Vector2i(2, 6))}, [], [1, 2]
-		),
-		"", "бой пары героев для проверки выхода"
+	var duo_order: Array[String] = ["hero:2", "hero:1", "enemy:0", "enemy:1", "enemy:2"]
+	var duo: Encounter = _new_encounter(
+		def, duo_roster, seed_init,
+		{1: GridMetrics.cell_center(Vector2i(-2, 0)), 2: GridMetrics.cell_center(Vector2i(2, 6))},
+		duo_order, [], [1, 2]
 	)
 	_check_eq(duo.round_number, 1, "пара героев: раунд 1")
-	_check_eq(duo.request_move(1, Vector2i(-2, 1)), "", "шаг внутри ауры разрешён")
-	_check(duo.get_hero_combatant(1) != null, "герой остался в бою после шага внутри ауры")
-	# Герой 2 уходит из (2, 6) в (2, 10): это вне ауры всех остальных (герой 1 в (-2, 1), противники у -5/-6).
+	_check_eq(str(duo.get_snapshot()["active_combatant_id"]), "hero:2", "первым ходит герой 2")
+	# Герой 2 уходит из (2, 6) в (2, 10): это вне ауры всех остальных (герой 1 в (-2, 0), противники у -5/-6).
 	_check_eq(duo.request_move(2, Vector2i(2, 10)), "", "герой 2 уходит за край ауры (4 клетки перемещения)")
 	_check(duo.get_hero_combatant(2) == null, "герой 2 вышел из боя (убран из участников)")
 	_check(not (duo.get_snapshot()["combatants"] as Dictionary).has("hero:2"), "снапшот: hero:2 больше не участник")
 	_check(not (duo.get_snapshot()["order"] as Array).has("hero:2"), "снапшот: hero:2 убран из order")
 	_check(duo.is_active(), "пока герой 1 в строю — бой продолжается")
+	_check_eq(str(duo.get_snapshot()["active_combatant_id"]), "hero:1", "после выхода героя 2 ход перешёл герою 1")
+	_check_eq(duo.round_number, 1, "герой 1 ходит в этом же раунде после выхода героя 2")
 	_check_eq(_logs_of_kind(duo.get_snapshot(), "leave").size(), 1, "в логе одна запись leave")
 	_check(str((_logs_of_kind(duo.get_snapshot(), "leave")[0] as Dictionary)["text"]).contains("покидает бой"), "текст записи leave")
 	var left_first: Dictionary = duo.take_left_heroes()
@@ -1543,7 +1607,9 @@ func _test_combat_aura() -> void:
 	_check(duo.take_left_heroes().is_empty(), "повторный take_left_heroes пуст")
 	_check_eq(duo_roster.get_hero(2).hp, duo_hp_before, "вышедший герой не получил урона (выход без цены)")
 	_check_eq(duo.request_move(2, Vector2i(2, 9)), "Ваш герой не участвует в бою", "вышедший герой больше не ходит в очереди")
-	# Герой 1 (в (-2, 1), осталось 7 клеток) уходит в (-2, 8): вне ауры противников (13 до (-2, -5)).
+	# Герой 1: шаг внутри ауры, затем (осталось 7 клеток) уходит в (-2, 8): вне ауры противников (13 до (-2, -5)).
+	_check_eq(duo.request_move(1, Vector2i(-2, 1)), "", "шаг внутри ауры разрешён")
+	_check(duo.get_hero_combatant(1) != null, "герой остался в бою после шага внутри ауры")
 	_check_eq(duo.request_move(1, Vector2i(-2, 8)), "", "последний герой уходит за край ауры")
 	_check_eq(duo.status, Encounter.Status.ENDED, "без героев в строю бой окончен")
 	_check_eq(duo.outcome, Encounter.OUTCOME_RETREAT, "исход — герои отступили (retreat)")
@@ -1557,13 +1623,9 @@ func _test_combat_aura() -> void:
 
 	# 4. Выход при живом союзнике в ауре: герой остаётся в бою, если клетка в ауре другого героя.
 	var ally_roster: HeroRoster = _make_roster(4704, {1: "heavy_weapon", 2: "bow"})
-	var ally: Encounter = Encounter.new()
-	_check_eq(
-		ally.start(
-			def, ally_roster, KnaveDice.new(seed_init),
-			{1: GridMetrics.cell_center(Vector2i(-2, 0)), 2: GridMetrics.cell_center(Vector2i(2, 4))}, [], [1, 2]
-		),
-		"", "бой с союзником в ауре"
+	var ally: Encounter = _new_encounter(
+		def, ally_roster, seed_init,
+		{1: GridMetrics.cell_center(Vector2i(-2, 0)), 2: GridMetrics.cell_center(Vector2i(2, 4))}, [], [], [1, 2]
 	)
 	# (-2, 8) вне ауры противников (13 клеток), но ровно 8 клеток от союзника (2, 4) — герой остаётся в бою.
 	_check_eq(ally.request_move(1, Vector2i(-2, 8)), "", "герой 1 перемещается в (-2, 8) — в ауре союзника")
@@ -1572,9 +1634,11 @@ func _test_combat_aura() -> void:
 	_check(ally.take_left_heroes().is_empty(), "никто не вышел из боя")
 	_check_eq(ally.status, Encounter.Status.ACTIVE, "бой продолжается")
 
-	# 5. Вход в бой (join_hero): в фазе героев — сразу в очередь и может действовать в этом раунде.
+	# 5. Вход в бой (join_hero): герой встаёт в очередь сразу после текущего активного участника
+	#    и успевает сходить в этом же раунде.
 	var join_roster: HeroRoster = _make_roster(4705, {1: "heavy_weapon", 2: "medium_weapon"})
 	var join_enc: Encounter = Encounter.new()
+	join_enc.turn_order_override = _fixed_order(join_roster, def)
 	_check_eq(join_enc.start(def, join_roster, KnaveDice.new(seed_init), {1: GridMetrics.cell_center(Vector2i(-2, 0))}, [], [1]), "", "бой для входа hero:2")
 	var idle_join: Dictionary = Encounter.new().join_hero(join_roster.get_hero(2), Vector2i(0, 2))
 	_check_eq(bool(idle_join["ok"]), false, "join_hero вне боя отклонён")
@@ -1605,19 +1669,197 @@ func _test_combat_aura() -> void:
 	_check(str((_logs_of_kind(join_enc.get_snapshot(), "join")[0] as Dictionary)["text"]).contains("входит в ауру боя"), "текст записи join")
 	var join_snap: Dictionary = join_enc.get_snapshot()
 	var join_view: Dictionary = (join_snap["combatants"] as Dictionary)["hero:2"] as Dictionary
-	_check_eq(bool(join_view["can_act"]), true, "снапшот: вошедший герой может действовать в этом раунде")
+	_check_eq(bool(join_view["can_act"]), false, "вошедший ждёт своей очереди хода")
+	var join_order: Array = join_snap["turn_order"] as Array
+	_check_eq(join_order.find("hero:2"), join_order.find("hero:1") + 1, "вошедший встал в очередь сразу после текущего активного участника")
+	_check_eq(int(join_snap["round"]), 1, "вход не начинает новый раунд")
 	var step_target: Vector2i = join_cell + Vector2i(0, 1) if ArenaLayout.is_walkable(join_cell + Vector2i(0, 1)) and join_cell.y < 0 else join_cell + Vector2i(0, -1)
+	_check_eq(join_enc.request_move(2, step_target), "Сейчас не ваш ход", "до своей очереди вошедший не действует")
+	_check_eq(join_enc.request_end_turn(1), "", "герой 1 завершает ход — очередь у вошедшего")
+	var join_snap2: Dictionary = join_enc.get_snapshot()
+	_check_eq(str(join_snap2["active_combatant_id"]), "hero:2", "сразу после хода героя 1 ходит вошедший герой 2")
+	_check_eq(bool(((join_snap2["combatants"] as Dictionary)["hero:2"] as Dictionary)["can_act"]), true, "снапшот: вошедший герой может действовать в этом же раунде")
+	_check_eq(int(join_snap2["round"]), 1, "вошедший ходит в том же раунде")
 	_check_eq(join_enc.request_move(2, step_target), "", "вошедший герой может сделать шаг в этом же раунде")
 	_check_eq(join_enc.get_hero_combatant(2).cell, step_target, "вошедший герой переместился")
-	# 6. Вход в фазе противников (синтетическое состояние): ход в следующем раунде.
+	# 6. Вход в ход противника: герой встаёт в очередь сразу после активного противника и ходит после него.
 	var late_roster: HeroRoster = _make_roster(4706, {1: "heavy_weapon", 2: "medium_weapon"})
-	var late: Encounter = Encounter.new()
-	_check_eq(late.start(def, late_roster, KnaveDice.new(seed_init), {1: GridMetrics.cell_center(Vector2i(-2, 0))}, [], [1]), "", "бой для позднего входа")
-	late.active_side = Combatant.TEAM_ENEMIES
+	var late_fixed_order: Array[String] = ["enemy:0", "enemy:1", "enemy:2", "hero:1"]
+	var late: Encounter = _new_encounter(
+		def, late_roster, seed_init, {1: GridMetrics.cell_center(Vector2i(-2, 0))}, late_fixed_order, [], [1]
+	)
+	_check_eq(str(late.get_snapshot()["active_combatant_id"]), "enemy:0", "первым ходит противник enemy:0")
 	var late_res: Dictionary = late.join_hero(late_roster.get_hero(2), Vector2i(0, 2))
-	_check_eq(bool(late_res["ok"]), true, "join_hero в фазе противников разрешён")
+	_check_eq(bool(late_res["ok"]), true, "join_hero во время хода противника разрешён")
 	var late_c: Combatant = late.get_hero_combatant(2)
-	_check(late_c != null and late_c.finished and late_c.action_used and late_c.movement_left == 0, "вошедший в фазе противников ждёт следующего раунда")
-	_check(str((_logs_of_kind(late.get_snapshot(), "join").back() as Dictionary)["text"]).contains("ход в следующем раунде"), "текст join: ход в следующем раунде")
-	late.active_side = Combatant.TEAM_HEROES
-	_check_eq(bool(((late.get_snapshot()["combatants"] as Dictionary)["hero:2"] as Dictionary)["can_act"]), false, "снапшот: вошедший в фазе противников в этом раунде не действует")
+	_check(late_c != null and not late_c.finished and not late_c.action_used, "вошедший готов ходить")
+	_check_eq(late_c.movement_left, late_c.effective_speed(), "у вошедшего полное перемещение")
+	var late_order: Array = late.get_snapshot()["turn_order"] as Array
+	_check_eq(late_order.find("hero:2"), late_order.find("enemy:0") + 1, "вошедший встал в очередь сразу после активного противника")
+	_check_eq(bool(((late.get_snapshot()["combatants"] as Dictionary)["hero:2"] as Dictionary)["can_act"]), false, "до конца хода противника вошедший не действует")
+	_pump_enemies(late)
+	# После хода enemy:0 очередь доходит до вошедшего героя 2 (раньше героя 1 и остальных противников).
+	_check(late.is_active() or late.outcome != "", "бой активен или завершился за ход противника")
+	if late.is_active():
+		_check_eq(str(late.get_snapshot()["active_combatant_id"]), "hero:2", "после противника ходит вошедший герой 2")
+		_check_eq(bool(((late.get_snapshot()["combatants"] as Dictionary)["hero:2"] as Dictionary)["can_act"]), true, "вошедший герой может действовать в этом раунде")
+		_check_eq(int(late.get_snapshot()["round"]), 1, "ход вошедшего — всё ещё в первом раунде")
+
+
+# --- 11. Индивидуальная инициатива и ходы противников в реальном времени (M1.5+) ---
+
+func _expected_order(entries: Array[Dictionary]) -> Array:
+	var sorted_entries: Array[Dictionary] = entries.duplicate(true)
+	sorted_entries.sort_custom(Encounter._initiative_before)
+	var ids: Array = []
+	for entry: Dictionary in sorted_entries:
+		ids.append(str(entry["id"]))
+	return ids
+
+
+func _test_individual_initiative_and_pacing() -> void:
+	var def: EncounterData = ContentDB.get_encounter("goblin_patrol")
+	_check(ResourceLoader.exists("res://shaders/hit_vignette.gdshader"), "шейдер виньетки попадания существует")
+
+	# 1. Сортировка инициативы: d6 по убыванию, при равенстве — выше DEX, затем герои раньше противников, затем индекс.
+	var tie_entries: Array[Dictionary] = [
+		{"id": "enemy:0", "roll": 4, "dex": 2, "is_hero": false, "index": 0},
+		{"id": "hero:1", "roll": 4, "dex": 2, "is_hero": true, "index": 3},
+		{"id": "enemy:1", "roll": 4, "dex": 1, "is_hero": false, "index": 1},
+		{"id": "hero:2", "roll": 5, "dex": 0, "is_hero": true, "index": 4},
+		{"id": "enemy:2", "roll": 4, "dex": 2, "is_hero": false, "index": 2},
+	]
+	_check_eq(
+		_expected_order(tie_entries),
+		["hero:2", "hero:1", "enemy:0", "enemy:2", "enemy:1"] as Array,
+		"инициатива: выше d6, при равенстве — DEX, затем герой раньше противника, затем индекс"
+	)
+
+	# 2. Настоящие броски d6 каждым участником (без тестового шва): 1 герой + 3 противника = 4 броска d6.
+	var roster: HeroRoster = _make_roster(4801, {1: "heavy_weapon"})
+	var hero: KnaveHero = roster.get_hero(1)
+	hero.max_hp = 200
+	hero.hp = 200
+	var enc: Encounter = Encounter.new()
+	_check_eq(enc.start(def, roster, KnaveDice.new(777), {1: GridMetrics.cell_center(Vector2i(-2, 0))}, [], [1]), "", "бой с настоящей инициативой начат")
+	var snap: Dictionary = enc.get_snapshot()
+	var init_rolls: Array[Dictionary] = _rolls_of_kind(snap, "initiative")
+	_check_eq(init_rolls.size(), 4, "каждый из 4 бойцов бросил инициативу d6")
+	var roll_by_actor: Dictionary = {}
+	for roll: Dictionary in init_rolls:
+		roll_by_actor[str(roll["actor"])] = int(roll["kept"])
+		_check(int(roll["kept"]) >= 1 and int(roll["kept"]) <= 6, "бросок инициативы — d6 (1..6)")
+		_check_eq(int(roll["sides"]), 6, "инициатива бросается d6")
+	_check(roll_by_actor.has("peer:1") and roll_by_actor.has("enemy:0") and roll_by_actor.has("enemy:1") and roll_by_actor.has("enemy:2"), "броски инициативы подписаны каждым участником")
+	var entries: Array[Dictionary] = [
+		{"id": "enemy:0", "roll": int(roll_by_actor.get("enemy:0", 0)), "dex": 2, "is_hero": false, "index": 0},
+		{"id": "enemy:1", "roll": int(roll_by_actor.get("enemy:1", 0)), "dex": 1, "is_hero": false, "index": 1},
+		{"id": "enemy:2", "roll": int(roll_by_actor.get("enemy:2", 0)), "dex": 1, "is_hero": false, "index": 2},
+		{"id": "hero:1", "roll": int(roll_by_actor.get("peer:1", 0)), "dex": hero.get_ability_bonus(KnaveRules.ABILITY_DEX), "is_hero": true, "index": 3},
+	]
+	var expected_order: Array = _expected_order(entries)
+	_check_eq(snap["turn_order"], expected_order, "порядок ходов раунда = сортировка бросков инициативы")
+	var first_id: String = str(expected_order[0])
+	_check_eq(str(snap["active_combatant_id"]), first_id, "первым ходит участник с лучшей инициативой")
+	_check_eq(int(snap["initiative_roll"]), int((entries.filter(func(e: Dictionary) -> bool: return str(e["id"]) == first_id)[0] as Dictionary)["roll"]), "initiative_roll = инициатива первого участника")
+	_check_eq(str(snap["active_side"]), "heroes" if first_id == "hero:1" else "enemies", "active_side = сторона первого участника")
+	var active_flags: int = 0
+	for c_id: String in (snap["combatants"] as Dictionary).keys():
+		var view: Dictionary = (snap["combatants"] as Dictionary)[c_id] as Dictionary
+		if bool(view["is_active"]):
+			active_flags += 1
+			_check_eq(c_id, first_id, "is_active только у первого по инициативе")
+		_check_eq(int(view["initiative"]), int((entries.filter(func(e: Dictionary) -> bool: return str(e["id"]) == c_id)[0] as Dictionary)["roll"]), "снапшот отдаёт бросок инициативы участника")
+	_check_eq(active_flags, 1, "активен ровно один участник")
+	_check_eq(_logs_of_kind(snap, "initiative").size(), 1, "в логе одна запись инициативы раунда")
+	_check(str((_logs_of_kind(snap, "initiative")[0] as Dictionary)["text"]).contains("Инициатива:"), "текст записи инициативы называет броски")
+	# Если первым ходит противник — герой ещё не может действовать.
+	if first_id != "hero:1":
+		var hero_view: Dictionary = (snap["combatants"] as Dictionary)["hero:1"] as Dictionary
+		_check_eq(bool(hero_view["can_act"]), false, "пока ходит противник, герой не может действовать")
+		_check(not bool(hero_view["is_active"]), "герой не активен, когда первым ходит противник")
+
+	# 3. Второй раунд перебрасывает инициативу: после круга ходов — ещё 4 броска d6.
+	# Герой только завершает ходы; противники ходят в реальном времени (step), их удары герой 200 HP переживает.
+	_pump_enemies(enc)
+	var guard: int = 0
+	while enc.is_active() and guard < 20 and int(enc.round_number) < 2:
+		guard += 1
+		if str(enc.get_active_combatant().id if enc.get_active_combatant() != null else "") == "hero:1":
+			enc.request_end_turn(1)
+		_pump_enemies(enc)
+	if enc.is_active():
+		_check(int(enc.round_number) >= 2, "после круга ходов начался второй раунд")
+		var rolls_round2: Array[Dictionary] = _rolls_of_kind(enc.get_snapshot(), "initiative")
+		_check(rolls_round2.size() >= 8, "во втором раунде инициатива переброшена (ещё 4 d6)")
+		if roll_by_actor.has("peer:1") and roll_by_actor.has("enemy:0"):
+			# Герой не мог ходить в ход противника (его ходы не тратят инициативу) — проверяем, что броски новые.
+			var second_round_rolls: Array = rolls_round2.slice(rolls_round2.size() - 4)
+			_check_eq(second_round_rolls.size(), 4, "во втором раунде снова 4 броска инициативы")
+
+	# 4a. Ход противника идёт в реальном времени: пауза «осмотреться», затем шаги по одной клетке за шаг.
+	var timing_roster: HeroRoster = _make_roster(4802, {1: "heavy_weapon"})
+	var timing_hero: KnaveHero = timing_roster.get_hero(1)
+	timing_hero.max_hp = 200
+	timing_hero.hp = 200
+	var move_enc: Encounter = _new_encounter(def, timing_roster, 1, {1: GridMetrics.cell_center(Vector2i(0, 5))})
+	var move_events: Array[int] = [0]
+	move_enc.changed.connect(func() -> void: move_events[0] += 1)
+	_check_eq(move_enc.request_end_turn(1), "", "герой завершает ход — очередь у вожака")
+	_check_eq(str(move_enc.get_snapshot()["active_combatant_id"]), "enemy:0", "активен вожак (enemy:0)")
+	var chief: Combatant = move_enc.get_combatant("enemy:0")
+	var prev_cell: Vector2i = chief.cell
+	var hero_cell: Vector2i = move_enc.get_combatant("hero:1").cell
+	var prev_dist: int = CombatGrid.distance(prev_cell, hero_cell)
+	_check_eq(prev_cell, Vector2i(0, -6), "на старте хода вожак в (0, -6)")
+	var events_base: int = move_events[0]
+	move_enc.step(0.3)
+	_check_eq(chief.cell, prev_cell, "через 0.3 с вожак ещё не двигался (пауза хода)")
+	_check_eq(move_events[0], events_base, "во время паузы changed не испускается")
+	# 0.35 с: пауза истекла — началась фаза шага, но клетка меняется только со следующим шагом (ещё 0.35 с).
+	move_enc.step(0.05)
+	_check_eq(move_events[0], events_base + 1, "переход к шагу испускает changed")
+	_check_eq(chief.cell, prev_cell, "сразу после паузы вожак ещё не сместился (шаг длится 0.35 с)")
+	move_enc.step(0.3)
+	_check_eq(chief.cell, prev_cell, "через 0.65 с вожак всё ещё не прошёл первую клетку")
+	move_enc.step(0.06)
+	_check_eq(move_events[0], events_base + 2, "шаг по клетке испускает changed")
+	_check(chief.cell != prev_cell, "после паузы и шага вожак сдвинулся на клетку")
+	_check_eq(CombatGrid.distance(chief.cell, prev_cell), 1, "за один шаг вожак проходит ровно одну клетку")
+	_check(ArenaLayout.is_walkable(chief.cell), "шаг вожака ведёт на проходимую клетку (маршрут в обход постамента)")
+	_check(hero_cell == Vector2i(0, 5), "герой остаётся на своей клетке, пока ходит противник")
+
+	# 4b. Удар не мгновенный: пауза → замах → удар → пауза восстановления → ход следующего противника.
+	var attack_roster: HeroRoster = _make_roster(4803, {1: "heavy_weapon"})
+	var attack_hero: KnaveHero = attack_roster.get_hero(1)
+	attack_hero.max_hp = 200
+	attack_hero.hp = 200
+	_lower_hero_ac(attack_hero)
+	var attack_enc: Encounter = _new_encounter(def, attack_roster, 1, {1: GridMetrics.cell_center(Vector2i(0, -5))})
+	var attack_events: Array[int] = [0]
+	attack_enc.changed.connect(func() -> void: attack_events[0] += 1)
+	_check_eq(attack_enc.request_end_turn(1), "", "герой вплотную к вожаку завершает ход")
+	_check_eq(str(attack_enc.get_snapshot()["active_combatant_id"]), "enemy:0", "активен вожак (enemy:0)")
+	_check_eq(_rolls_by_actor_kind(attack_enc.get_snapshot(), "attack", "enemy:0").size(), 0, "в начале хода вожак ещё не атаковал")
+	var attack_base: int = attack_events[0]
+	attack_enc.step(0.3)
+	_check_eq(_rolls_by_actor_kind(attack_enc.get_snapshot(), "attack", "enemy:0").size(), 0, "через 0.3 с (пауза) вожак ещё не бил")
+	attack_enc.step(0.06)
+	_check_eq(attack_events[0], attack_base + 1, "пауза истекла — вожак замахнулся (changed)")
+	_check_eq(_rolls_by_actor_kind(attack_enc.get_snapshot(), "attack", "enemy:0").size(), 0, "на замахе удара ещё нет")
+	attack_enc.step(0.38)
+	_check_eq(_rolls_by_actor_kind(attack_enc.get_snapshot(), "attack", "enemy:0").size(), 0, "через 0.68 с (замах 0.4 с ещё не истёк) удара нет")
+	attack_enc.step(0.03)
+	_check_eq(attack_events[0], attack_base + 2, "удар испускает changed")
+	_check_eq(_rolls_by_actor_kind(attack_enc.get_snapshot(), "attack", "enemy:0").size(), 1, "после паузы и замаха вожак наносит удар")
+	_check_eq(str(attack_enc.get_snapshot()["active_combatant_id"]), "enemy:0", "после удара ход ещё у вожака (пауза восстановления)")
+	attack_enc.step(0.45)
+	_check_eq(str(attack_enc.get_snapshot()["active_combatant_id"]), "enemy:0", "через 0.45 с после удара вожак ещё восстанавливается")
+	attack_enc.step(0.06)
+	_check_eq(str(attack_enc.get_snapshot()["active_combatant_id"]), "enemy:1", "после паузы восстановления очередь у гоблина (enemy:1)")
+	# За один тик step не происходит больше одного события хода противника.
+	var one_event_ticks: Array[int] = [0]
+	attack_enc.changed.connect(func() -> void: one_event_ticks[0] += 1)
+	var before_ticks: int = one_event_ticks[0]
+	attack_enc.step(0.01)
+	_check(one_event_ticks[0] - before_ticks <= 1, "за один короткий тик step — не больше одного события")

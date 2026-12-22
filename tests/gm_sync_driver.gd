@@ -498,6 +498,11 @@ func _player_flow(world: Node) -> bool:
 		await _wait_frames(4)
 		if not bool(_net.call("start_encounter", "goblin_patrol")):
 			failures.append("start_encounter вернул false")
+		# Ходы противников идут в реальном времени; в E2E их темп умеренно ускорен, чтобы Мастер успел
+		# отыграть команды через консоль, а бой не тянулся десятки секунд.
+		var encounter_obj: Variant = _net.get("_encounter")
+		if encounter_obj != null:
+			encounter_obj.call("set_pacing_scale", 0.08)
 		print("%s STEP 6b start_encounter returned, status=%s" % [tag, str(_encounter().get("status", ""))])
 	var active: bool = await _wait_until(
 		func() -> bool: return str(_encounter().get("status", "")) == "active", 20.0
@@ -505,60 +510,25 @@ func _player_flow(world: Node) -> bool:
 	if not active:
 		failures.append("бой не начался")
 	else:
-		await _wait_frames(10)
-		if is_host:
-			var gm_check_ok: bool = await _wait_until(
-				func() -> bool: return _rolls_by(_encounter(), "gm_check", "peer:%d" % local_peer).size() >= 1, 25.0
-			)
-			if gm_check_ok:
-				checks["gm_check_seen"] = true
-			else:
-				failures.append("нет проверки Мастера для героя в журнале боя")
-			if await _wait_until(func() -> bool: return _rolls_of_kind(_encounter(), "gm_stunt_save").size() >= 1, 25.0):
-				checks["gm_stunt_seen"] = true
-			else:
-				failures.append("нет броска трюка Мастера в журнале боя")
-			if await _wait_until(
-				func() -> bool:
-					for roll_variant: Variant in _rolls_of_kind(_encounter(), "morale"):
-						var meta: Dictionary = (roll_variant as Dictionary).get("meta", {}) as Dictionary
-						if str(meta.get("reason", "")) == "Мастер":
-							return true
-					return false,
-				25.0
-			):
-				checks["morale_seen"] = true
-			else:
-				failures.append("нет проверки морали от Мастера в журнале боя")
-			# Ждём, пока Мастер выдаст преимущество вожаку: только после этого хост завершает ход.
-			var adv_ok: bool = await _wait_until(
-				func() -> bool:
-					var chief: Dictionary = ((_encounter().get("combatants", {}) as Dictionary).get("enemy:0", {}) as Dictionary)
-					return str((chief.get("arbiter", {}) as Dictionary).get("mode", "")) == "advantage",
-				25.0
-			)
-			if adv_ok:
-				checks["arbiter_adv_seen"] = true
-			else:
-				failures.append("Мастер не выдал преимущество вожаку")
-		# Завершаем ходы героев (кнопкой CombatPanel, если доступна), пока бой не завершится.
+		await _wait_frames(6)
+		# Ходы строго по очереди инициативы, противники ходят в реальном времени: оба игрока завершают
+		# свой ход, когда очередь доходит до них, а факты боя копят в _combat_watch (снапшот боя
+		# хранит только последние 80 записей/бросков — преимущество вожаку Мастер выдаёт до его хода,
+		# и оно расходуется на первом же броске атаки вожака).
 		await _play_out_combat(world, local_peer)
-		# Снапшот боя хранит только последние 80 бросков/записей: всё, что нужно проверить, ловим по ходу боя.
 		var watch: Dictionary = _combat_watch
-		if not is_host:
-			# Второй игрок видит общий журнал боя: проверка Мастера назначена герою-хосту (hero:1).
-			checks["gm_check_seen"] = bool(watch.get("gm_check", false))
-			if not bool(checks["gm_check_seen"]):
-				failures.append("нет проверки Мастера в журнале боя")
-			checks["gm_stunt_seen"] = bool(watch.get("gm_stunt_save", false))
-			if not bool(checks["gm_stunt_seen"]):
-				failures.append("нет броска трюка Мастера в журнале боя")
-			checks["morale_seen"] = bool(watch.get("morale_master", false))
-			if not bool(checks["morale_seen"]):
-				failures.append("нет проверки морали от Мастера в журнале боя")
-			checks["arbiter_adv_seen"] = bool(watch.get("arbiter_log", false))
-			if not bool(checks["arbiter_adv_seen"]):
-				failures.append("нет записей арбитра Мастера в журнале боя")
+		checks["gm_check_seen"] = bool(watch.get("gm_check", false))
+		if not bool(checks["gm_check_seen"]):
+			failures.append("нет проверки Мастера в журнале боя")
+		checks["gm_stunt_seen"] = bool(watch.get("gm_stunt_save", false))
+		if not bool(checks["gm_stunt_seen"]):
+			failures.append("нет броска трюка Мастера в журнале боя")
+		checks["morale_seen"] = bool(watch.get("morale_master", false))
+		if not bool(checks["morale_seen"]):
+			failures.append("нет проверки морали от Мастера в журнале боя")
+		checks["arbiter_adv_seen"] = bool(watch.get("arbiter_adv", false))
+		if not bool(checks["arbiter_adv_seen"]):
+			failures.append("Мастер не выдал преимущество вожаку")
 		checks["chief_adv_attack"] = bool(watch.get("chief_adv_attack", false))
 		if not bool(checks["chief_adv_attack"]):
 			failures.append("атака вожака не прошла с преимуществом Мастера")
@@ -592,6 +562,11 @@ func _hero_snapshot_pos(peer_id: int) -> Vector3:
 
 ## Отметить в _combat_watch факты, которые встречаются в журнале боя (пока они не вытеснены окном 80 записей).
 func _scan_combat_watch(snap: Dictionary) -> void:
+	# Преимущество вожаку от Мастера живёт в снапшоте до его первого броска — ловим его по ходу боя.
+	var combatants: Dictionary = snap.get("combatants", {}) as Dictionary
+	var chief_view: Dictionary = combatants.get("enemy:0", {}) as Dictionary
+	if str((chief_view.get("arbiter", {}) as Dictionary).get("mode", "")) == "advantage":
+		_combat_watch["arbiter_adv"] = true
 	for roll_variant: Variant in snap.get("rolls", []) as Array:
 		var roll: Dictionary = roll_variant
 		var kind: String = str(roll.get("kind", ""))
