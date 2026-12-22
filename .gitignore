@@ -1,0 +1,32 @@
+# Корень игрового репозитория NEWAIRPG — каталог exalted-rpg/.
+# В публичный репозиторий попадает ТОЛЬКО игра. Инструменты агента (.opencode/),
+# blender-исходники, временные файлы и кэши живут уровнем выше и сюда не коммитятся.
+
+# --- Инструменты и локальные файлы ---
+.opencode/
+*.log
+*.tmp
+
+# --- Godot 4+ specific ignores ---
+.godot/
+/android/
+~*.dll
+.nomedia
+
+# Godot-specific ignores
+.import/
+export.cfg
+export_credentials.cfg
+
+# Imported translations (automatically generated from CSV files)
+*.translation
+
+# Mono-specific ignores
+.mono/
+data_*/
+mono_crash.*.json
+
+# Export outputs
+*.exe
+# Uncomment if your project does not version PCK files as runtime dependencies.
+# *.pck

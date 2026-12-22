@@ -1,0 +1,104 @@
+[gd_scene load_steps=4 format=3]
+
+[ext_resource type="Script" path="res://src/world/world_scene.gd" id="1_world"]
+[ext_resource type="PackedScene" path="res://src/camera/camera_rig.tscn" id="2_rig"]
+[ext_resource type="PackedScene" path="res://scenes/actors/hero_placeholder.tscn" id="3_hero"]
+
+[node name="World" type="Node3D"]
+script = ExtResource("1_world")
+main_menu_scene_path = "res://scenes/main_menu.tscn"
+hero_scene = ExtResource("3_hero")
+
+[node name="CameraRig" parent="." instance=ExtResource("2_rig")]
+unique_name_in_owner = true
+
+[node name="Heroes" type="Node3D" parent="."]
+unique_name_in_owner = true
+
+[node name="Enemies" type="Node3D" parent="."]
+unique_name_in_owner = true
+
+[node name="HUD" type="CanvasLayer" parent="."]
+unique_name_in_owner = true
+
+[node name="Margin" type="MarginContainer" parent="HUD"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+theme_override_constants/margin_left = 20
+theme_override_constants/margin_top = 16
+theme_override_constants/margin_right = 20
+theme_override_constants/margin_bottom = 16
+
+[node name="Layout" type="VBoxContainer" parent="HUD/Margin"]
+layout_mode = 2
+mouse_filter = 2
+theme_override_constants/separation = 6
+
+[node name="TopBar" type="HBoxContainer" parent="HUD/Margin/Layout"]
+layout_mode = 2
+mouse_filter = 2
+theme_override_constants/separation = 16
+
+[node name="SessionLabel" type="Label" parent="HUD/Margin/Layout/TopBar"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.93, 0.95, 0.98, 1)
+theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 1)
+theme_override_constants/outline_size = 8
+theme_override_font_sizes/font_size = 18
+text = "M1.4 · Мир: crossroads · seed 0"
+vertical_alignment = 1
+
+[node name="TopSpacer" type="Control" parent="HUD/Margin/Layout/TopBar"]
+layout_mode = 2
+size_flags_horizontal = 3
+mouse_filter = 2
+
+[node name="RoleLabel" type="Label" parent="HUD/Margin/Layout/TopBar"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.95, 0.62, 0.24, 1)
+theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 1)
+theme_override_constants/outline_size = 8
+theme_override_font_sizes/font_size = 18
+text = "Вы: Игрок 1"
+vertical_alignment = 1
+
+[node name="LeaveButton" type="Button" parent="HUD/Margin/Layout/TopBar"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(190, 40)
+layout_mode = 2
+theme_override_font_sizes/font_size = 15
+text = "Покинуть сессию"
+
+[node name="NoticeLabel" type="Label" parent="HUD/Margin/Layout"]
+unique_name_in_owner = true
+layout_mode = 2
+mouse_filter = 2
+theme_override_colors/font_color = Color(0.8, 0.86, 0.95, 1)
+theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 1)
+theme_override_constants/outline_size = 7
+theme_override_font_sizes/font_size = 15
+text = "M1.4: создайте героя в панели слева (C)."
+autowrap_mode = 3
+
+[node name="MiddleSpacer" type="Control" parent="HUD/Margin/Layout"]
+layout_mode = 2
+size_flags_vertical = 3
+mouse_filter = 2
+
+[node name="HelpLabel" type="Label" parent="HUD/Margin/Layout"]
+unique_name_in_owner = true
+layout_mode = 2
+mouse_filter = 2
+theme_override_colors/font_color = Color(0.82, 0.87, 0.94, 1)
+theme_override_colors/font_outline_color = Color(0.02, 0.03, 0.05, 1)
+theme_override_constants/outline_size = 7
+theme_override_font_sizes/font_size = 15
+text = "WASD — движение · Tab — Follow / Free · колесо — зум · C — панель героя"
+autowrap_mode = 3

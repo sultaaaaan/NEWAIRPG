@@ -1,0 +1,19 @@
+[gd_resource type="Resource" script_class="EncounterData" load_steps=6 format=3]
+
+[ext_resource type="Script" path="res://src/combat/encounter_data.gd" id="1_encounter"]
+[ext_resource type="Script" path="res://src/combat/enemy_data.gd" id="2_enemy_script"]
+[ext_resource type="Resource" path="res://data/enemies/goblin_chief.tres" id="3_enemy"]
+[ext_resource type="Resource" path="res://data/enemies/goblin.tres" id="4_enemy"]
+[ext_resource type="Resource" path="res://data/enemies/goblin_archer.tres" id="5_enemy"]
+
+[resource]
+script = ExtResource("1_encounter")
+id = "goblin_patrol"
+display_name = "Патруль гоблинов"
+description = "У северной стены бродят трое гоблинов; у постамента оброненная кем-то книга заклинаний. Встреча срабатывает, когда сознательный герой входит в отмеченную зону."
+enemies = Array[ExtResource("2_enemy_script")]([ExtResource("3_enemy"), ExtResource("4_enemy"), ExtResource("5_enemy")])
+enemy_cells = Array[Vector2i]([Vector2i(0, -6), Vector2i(-2, -5), Vector2i(2, -5)])
+trigger_cell = Vector2i(0, -4)
+trigger_radius = 1
+find_spellbooks = Array[String](["spellbook_sleep"])
+one_shot = true

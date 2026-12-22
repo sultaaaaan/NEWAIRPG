@@ -1,0 +1,998 @@
+extends Node
+## Сетевой шлюз сессии (autoload /root/NetSession).
+## Транспорт: ENet. Сервер авторитетен: клиенты присылают запросы, сервер валидирует
+## через SessionService и рассылает полный снапшот лобби/сессии.
+## M1.1: лобби, роли (до 4 игроков + 1 Мастер + наблюдатели в пределах 5 участников),
+## готовность, старт сессии и приём/отключение участников. Синхронизация движения — M1.2.
+## M1.4: бой v0 — серверный Encounter, триггер встречи в исследовании, RPC боевых намерений
+## и полный снапшот боя (encounter_changed ≈ после каждого изменения).
+
+
+signal state_changed(snapshot: Dictionary)
+signal session_started(info: Dictionary)
+signal session_ended(reason: String, was_error: bool)
+signal error_occurred(message: String)
+## Частые снапшоты движения (≈20 Гц): { "tick": int, "heroes": { peer_id: {p, v, yaw, ack} } }.
+signal world_state_changed(world_snapshot: Dictionary)
+## M1.3: снапшот партии — черновики создания и готовые герои: { "drafts": {...}, "heroes": {...} }.
+signal hero_roster_changed(hero_roster: Dictionary)
+## M1.4: снапшот боя (Encounter.get_snapshot()); приходит после каждого изменения боя (reliable).
+signal encounter_changed(encounter_snapshot: Dictionary)
+
+enum Mode { NONE, HOST, CLIENT }
+enum Phase { OFFLINE, CONNECTING, LOBBY, IN_SESSION }
+
+const DEFAULT_PORT: int = 24565
+const CONNECT_TIMEOUT_SECONDS: float = 6.0
+const HOST_PEER_ID: int = 1
+const ENET_MAX_CLIENTS: int = 8
+const ENET_CHANNELS: int = 4
+const CHANNEL_MOVEMENT_INPUT: int = 1
+const CHANNEL_WORLD_SNAPSHOT: int = 2
+const WORLD_SNAPSHOT_INTERVAL: float = 1.0 / 20.0
+const RPC_JOIN_REQUEST: StringName = &"_rpc_request_join"
+const RPC_SYNC_SNAPSHOT: StringName = &"_rpc_sync_snapshot"
+const RPC_JOIN_REJECTED: StringName = &"_rpc_join_rejected"
+const RPC_ACTION_ERROR: StringName = &"_rpc_action_error"
+const RPC_REQUEST_ROLE: StringName = &"_rpc_request_role"
+const RPC_SET_READY: StringName = &"_rpc_set_ready"
+const RPC_MOVE_INPUT: StringName = &"_rpc_move_input"
+const RPC_WORLD_SNAPSHOT: StringName = &"_rpc_world_snapshot"
+const RPC_HERO_SWAP_ABILITIES: StringName = &"_rpc_hero_swap_abilities"
+const RPC_HERO_SET_GEAR_DISCARDED: StringName = &"_rpc_hero_set_gear_discarded"
+const RPC_HERO_SELECT_WEAPON: StringName = &"_rpc_hero_select_weapon"
+const RPC_HERO_CONFIRM: StringName = &"_rpc_hero_confirm"
+const RPC_HERO_ITEM_ACTION: StringName = &"_rpc_hero_item_action"
+const RPC_SYNC_HERO_ROSTER: StringName = &"_rpc_sync_hero_roster"
+const RPC_COMBAT_ACTION: StringName = &"_rpc_combat_action"
+const RPC_SYNC_ENCOUNTER: StringName = &"_rpc_sync_encounter"
+
+var mode: Mode = Mode.NONE
+var phase: Phase = Phase.OFFLINE
+var snapshot: Dictionary = {}
+var local_peer_id: int = 0
+var local_port: int = DEFAULT_PORT
+var last_notice: String = ""
+## Последний полученный снапшот движения (на хосте — сразу после симуляции, у клиентов — по RPC).
+var latest_world_snapshot: Dictionary = {}
+## Последний полученный снапшот партии (черновики/герои); на хосте — после изменения, у клиентов — по RPC.
+var latest_hero_roster: Dictionary = {}
+## Последний полученный снапшот боя (M1.4); пустой словарь, пока боёв не было; status: idle/active/ended.
+var latest_encounter: Dictionary = {}
+
+var _session_service: SessionService = null
+var _movement_sim: MovementSimulation = null
+var _hero_roster: HeroRoster = null
+var _encounter: Encounter = null
+var _encounter_outcome_emitted: bool = false
+var _trigger_consumed: bool = false
+var _world_snapshot_accumulator: float = 0.0
+var _pending_display_name: String = ""
+var _pending_role_key: StringName = &""
+var _connect_attempt_id: int = 0
+
+
+func _ready() -> void:
+	multiplayer.connected_to_server.connect(_on_connected_to_server)
+	multiplayer.connection_failed.connect(_on_connection_failed)
+	multiplayer.server_disconnected.connect(_on_server_disconnected)
+	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
+
+
+func _physics_process(delta: float) -> void:
+	if mode != Mode.HOST or phase != Phase.IN_SESSION or _movement_sim == null:
+		return
+	if _encounter != null and _encounter.is_active():
+		# Бой пошаговый: свободное движение в исследовании заморожено, тикает только таймер хода.
+		_encounter.step(delta)
+	else:
+		_movement_sim.step(delta)
+		_check_encounter_trigger()
+	_world_snapshot_accumulator += delta
+	if _world_snapshot_accumulator >= WORLD_SNAPSHOT_INTERVAL:
+		_world_snapshot_accumulator -= WORLD_SNAPSHOT_INTERVAL
+		_broadcast_world_snapshot()
+
+
+## Создать listen-сервер (хост одновременно является локальным участником).
+func host_session(display_name: String, role_key: StringName, port: int = DEFAULT_PORT) -> Error:
+	if mode != Mode.NONE:
+		return ERR_ALREADY_IN_USE
+	if port < 0 or port > 65535:
+		_report_local_error("Некорректный порт: %d" % port)
+		return ERR_INVALID_PARAMETER
+	var peer: ENetMultiplayerPeer = ENetMultiplayerPeer.new()
+	var error: Error = peer.create_server(port, ENET_MAX_CLIENTS, ENET_CHANNELS)
+	if error != OK:
+		_report_local_error("Не удалось открыть сервер на порту %d (код %d)" % [port, error])
+		return error
+	var service: SessionService = SessionService.new()
+	var host_error: String = service.add_host(display_name, role_key)
+	if host_error != "":
+		peer.close()
+		_report_local_error(host_error)
+		return ERR_INVALID_PARAMETER
+	multiplayer.multiplayer_peer = peer
+	_session_service = service
+	mode = Mode.HOST
+	local_peer_id = HOST_PEER_ID
+	local_port = port
+	last_notice = ""
+	_connect_attempt_id += 1
+	_update_snapshot(service.get_snapshot())
+	return OK
+
+
+## Подключиться к серверу как клиент. Роль запрашивается у сервера; при отказе придёт session_ended.
+func join_session(
+	address: String, port: int, display_name: String, requested_role: StringName
+) -> Error:
+	if mode != Mode.NONE:
+		return ERR_ALREADY_IN_USE
+	if port < 1 or port > 65535:
+		_report_local_error("Некорректный порт: %d" % port)
+		return ERR_INVALID_PARAMETER
+	var normalized_role: StringName = _normalize_role_key(requested_role)
+	if normalized_role.is_empty():
+		_report_local_error("Недопустимая роль для подключения")
+		return ERR_INVALID_PARAMETER
+	var host_address: String = address.strip_edges()
+	if host_address.is_empty():
+		host_address = "127.0.0.1"
+	var peer: ENetMultiplayerPeer = ENetMultiplayerPeer.new()
+	var error: Error = peer.create_client(host_address, port, ENET_CHANNELS)
+	if error != OK:
+		_report_local_error("Не удалось начать подключение к %s:%d (код %d)" % [host_address, port, error])
+		return error
+	multiplayer.multiplayer_peer = peer
+	mode = Mode.CLIENT
+	phase = Phase.CONNECTING
+	snapshot = {}
+	local_peer_id = 0
+	local_port = port
+	_pending_display_name = display_name
+	_pending_role_key = normalized_role
+	last_notice = ""
+	_connect_attempt_id += 1
+	var attempt_id: int = _connect_attempt_id
+	var timer: SceneTreeTimer = get_tree().create_timer(CONNECT_TIMEOUT_SECONDS, true)
+	timer.timeout.connect(_on_connect_timeout.bind(attempt_id))
+	return OK
+
+
+## Запросить смену роли в лобби (хост применяет локально, клиент шлёт запрос серверу).
+func request_role(role_key: StringName) -> void:
+	var normalized_role: StringName = _normalize_role_key(role_key)
+	if normalized_role.is_empty():
+		_report_local_error("Недопустимая роль")
+		return
+	if mode == Mode.HOST:
+		_server_handle_role_request(HOST_PEER_ID, normalized_role)
+	elif mode == Mode.CLIENT:
+		if phase != Phase.LOBBY:
+			_report_local_error("Роль можно менять только в лобби")
+			return
+		rpc_id(1, RPC_REQUEST_ROLE, normalized_role)
+	else:
+		_report_local_error("Нет активной сессии")
+
+
+## Отметить готовность (хост всегда готов, наблюдатели не отмечаются).
+func set_ready(is_ready: bool) -> void:
+	if mode == Mode.HOST:
+		_server_handle_ready(HOST_PEER_ID, is_ready)
+	elif mode == Mode.CLIENT:
+		if phase != Phase.LOBBY:
+			_report_local_error("Менять готовность можно только в лобби")
+			return
+		rpc_id(1, RPC_SET_READY, is_ready)
+	else:
+		_report_local_error("Нет активной сессии")
+
+
+## Запустить сессию (только хост). После валидации все клиенты получают снапшот in_session,
+## а сервер создаёт симуляцию движения героев.
+func start_session() -> void:
+	if mode != Mode.HOST or _session_service == null:
+		_report_local_error("Начать игру может только хост")
+		return
+	var start_error: String = _session_service.start_session(randi())
+	if start_error != "":
+		_report_local_error(start_error)
+		return
+	var start_snapshot: Dictionary = _session_service.get_snapshot()
+	var participants: Array = start_snapshot.get("participants", [])
+	_movement_sim = MovementSimulation.new()
+	_movement_sim.configure(participants)
+	latest_world_snapshot = {}
+	_world_snapshot_accumulator = 0.0
+	_hero_roster = HeroRoster.new()
+	_hero_roster.configure(participants, int(start_snapshot.get("world_seed", 0)))
+	latest_hero_roster = {}
+	_encounter = null
+	_encounter_outcome_emitted = false
+	_trigger_consumed = false
+	latest_encounter = {}
+	_server_broadcast_snapshot()
+	_broadcast_hero_roster()
+
+
+## Отправить ввод движения героя (мировое направление XZ; сервер ограничивает длину и скорость).
+## Хост применяет ввод локально к своей симуляции, клиент шлёт unreliable_ordered RPC.
+func send_move_input(input_seq: int, direction: Vector3) -> void:
+	if phase != Phase.IN_SESSION or input_seq <= 0:
+		return
+	if is_nan(direction.x) or is_nan(direction.z) or is_inf(direction.x) or is_inf(direction.z):
+		return
+	var wire_direction: Vector2 = Vector2(direction.x, direction.z)
+	if wire_direction.length_squared() > 1.0:
+		wire_direction = wire_direction.normalized()
+	if mode == Mode.HOST:
+		_apply_move_input(HOST_PEER_ID, input_seq, wire_direction)
+	elif mode == Mode.CLIENT:
+		rpc_id(HOST_PEER_ID, RPC_MOVE_INPUT, input_seq, wire_direction)
+
+
+## Применить ввод движения на сервере: во время боя и для героев без сознания/погибших
+## направление обнуляется, но seq подтверждается (клиентское предсказание сверяется по ack).
+func _apply_move_input(peer_id: int, input_seq: int, direction: Vector2) -> void:
+	if _movement_sim == null:
+		return
+	var effective: Vector2 = direction
+	if _encounter != null and _encounter.is_active():
+		effective = Vector2.ZERO
+	elif _hero_roster != null:
+		# Герой без сознания/погибший (лист создан и HP ≤ 0) не двигается; черновик без листа ходить может.
+		var hero: KnaveHero = _hero_roster.get_hero(peer_id)
+		if hero != null and hero.hp <= 0:
+			effective = Vector2.ZERO
+	_movement_sim.set_input(peer_id, input_seq, effective)
+
+
+## --- M1.3: команды создания героя и инвентаря (сервер авторитетен) ---
+
+## Поменять местами две характеристики в черновике (один раз). Хост — локально, клиент — RPC.
+func swap_hero_abilities(first: String, second: String) -> void:
+	if not _can_request_hero_command():
+		return
+	if mode == Mode.HOST:
+		_server_handle_hero_swap(HOST_PEER_ID, first, second)
+	else:
+		rpc_id(HOST_PEER_ID, RPC_HERO_SWAP_ABILITIES, first, second)
+
+
+## Отметить снаряжение из таблиц как выброшенное (true) или оставленное (false).
+func set_hero_gear_discarded(key: String, discarded: bool) -> void:
+	if not _can_request_hero_command():
+		return
+	if mode == Mode.HOST:
+		_server_handle_hero_gear_discarded(HOST_PEER_ID, key, discarded)
+	else:
+		rpc_id(HOST_PEER_ID, RPC_HERO_SET_GEAR_DISCARDED, key, discarded)
+
+
+## Выбрать стартовое оружие из списка Knave.
+func select_hero_weapon(item_id: String) -> void:
+	if not _can_request_hero_command():
+		return
+	if mode == Mode.HOST:
+		_server_handle_hero_select_weapon(HOST_PEER_ID, item_id)
+	else:
+		rpc_id(HOST_PEER_ID, RPC_HERO_SELECT_WEAPON, item_id)
+
+
+## Подтвердить создание героя по текущему черновику.
+func confirm_hero() -> void:
+	if not _can_request_hero_command():
+		return
+	if mode == Mode.HOST:
+		_server_handle_hero_confirm(HOST_PEER_ID)
+	else:
+		rpc_id(HOST_PEER_ID, RPC_HERO_CONFIRM)
+
+
+## Действие с готовым героем: "hold" / "stow" / "wear" / "unwear".
+func hero_item_action(action: String, uid: int) -> void:
+	if not _can_request_hero_command():
+		return
+	if mode == Mode.HOST:
+		_server_handle_hero_item_action(HOST_PEER_ID, action, uid)
+	else:
+		rpc_id(HOST_PEER_ID, RPC_HERO_ITEM_ACTION, action, uid)
+
+
+## --- M1.4: бой v0 ---
+
+## Принудительно начать встречу (только хост/сервер; используется тестами и будущей GM-консолью).
+## encounter_id == "" — встреча по умолчанию из ContentDB. Возвращает true, если бой начался.
+func start_encounter(encounter_id: String = "") -> bool:
+	if mode != Mode.HOST or phase != Phase.IN_SESSION or _hero_roster == null:
+		_report_local_error("Начать встречу может только хост в активной сессии")
+		return false
+	if _encounter != null and _encounter.is_active():
+		_report_local_error("Бой уже идёт")
+		return false
+	var definition: EncounterData = ContentDB.get_encounter(encounter_id) if not encounter_id.is_empty() else ContentDB.get_default_encounter()
+	if definition == null:
+		_report_local_error("Встреча не найдена: %s" % encounter_id)
+		return false
+	return _start_encounter(definition)
+
+
+## Активен ли бой (по последнему снапшоту; одинаково для хоста и клиентов).
+func is_in_combat() -> bool:
+	return str(latest_encounter.get("status", "")) == Encounter.STATUS_ACTIVE
+
+
+## Перемещение героя в клетку (x, y) в пределах movement_left.
+func combat_move(cell: Vector2i) -> void:
+	_send_combat_action("move", {"to": cell})
+
+
+## Атака цели (id вида "enemy:0") оружием в руках.
+func combat_attack(target_id: String) -> void:
+	_send_combat_action("attack", {"target": target_id})
+
+
+## Трюк: "prone" (сбить с ног), "disarm" (обезоружить) или "push" (толкнуть).
+func combat_stunt(stunt: String, target_id: String) -> void:
+	_send_combat_action("stunt", {"stunt": stunt, "target": target_id})
+
+
+## Заклинание из книги (uid в инвентаре; книга должна быть в обеих руках) по цели.
+func combat_cast(spell_uid: int, target_id: String) -> void:
+	_send_combat_action("cast", {"uid": spell_uid, "target": target_id})
+
+
+## Действие «второе перемещение»: тратит действие, добавляет скорость к остатку перемещения.
+func combat_second_move() -> void:
+	_send_combat_action("second_move", {})
+
+
+## Завершить ход героя (в фазе героев порядок свободный).
+func combat_end_turn() -> void:
+	_send_combat_action("end_turn", {})
+
+
+func _send_combat_action(action: String, payload: Dictionary) -> void:
+	if mode == Mode.NONE or phase != Phase.IN_SESSION:
+		_report_local_error("Бой доступен только в активной сессии")
+		return
+	if mode == Mode.HOST:
+		_server_handle_combat_action(HOST_PEER_ID, action, payload)
+	else:
+		rpc_id(HOST_PEER_ID, RPC_COMBAT_ACTION, action, payload)
+
+
+## Выйти из сессии (клиент) или закрыть сервер (хост).
+func leave_session(notice: String = "") -> void:
+	if mode == Mode.NONE:
+		return
+	var was_host: bool = mode == Mode.HOST
+	_reset_connection()
+	var final_notice: String = notice
+	if final_notice.is_empty():
+		final_notice = "Сессия закрыта" if was_host else "Вы вышли из лобби"
+	last_notice = final_notice
+	session_ended.emit(final_notice, false)
+
+
+func clear_notice() -> void:
+	last_notice = ""
+
+
+func is_online() -> bool:
+	return mode != Mode.NONE
+
+
+func is_host() -> bool:
+	return mode == Mode.HOST
+
+
+func is_in_session() -> bool:
+	return phase == Phase.IN_SESSION
+
+
+func get_local_participant() -> Dictionary:
+	if local_peer_id <= 0:
+		return {}
+	var participants: Array = snapshot.get("participants", [])
+	for participant_variant: Variant in participants:
+		var participant: Dictionary = participant_variant
+		if int(participant.get("peer_id", 0)) == local_peer_id:
+			return participant
+	return {}
+
+
+func get_local_role_string() -> String:
+	var participant: Dictionary = get_local_participant()
+	if participant.is_empty():
+		return ""
+	return str(participant.get("role", ""))
+
+
+func get_players() -> Array[Dictionary]:
+	var players: Array[Dictionary] = []
+	var participants: Array = snapshot.get("participants", [])
+	for participant_variant: Variant in participants:
+		var participant: Dictionary = participant_variant
+		if str(participant.get("role", "")) == SessionService.ROLE_PLAYER:
+			players.append(participant)
+	players.sort_custom(
+		func(left: Dictionary, right: Dictionary) -> bool:
+			return int(left.get("slot", 0)) < int(right.get("slot", 0))
+	)
+	return players
+
+
+## --- RPC: клиент → сервер (валидируются по отправителю и роли сервера) ---
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_join(display_name: String, requested_role: StringName) -> void:
+	if not _is_server_authority() or _session_service == null:
+		return
+	var sender_id: int = multiplayer.get_remote_sender_id()
+	var result: Dictionary = _session_service.handle_join_request(sender_id, display_name, requested_role)
+	if not bool(result.get("ok", false)):
+		var reason: String = str(result.get("error", "Не удалось войти в лобби"))
+		rpc_id(sender_id, RPC_JOIN_REJECTED, reason)
+		_schedule_peer_disconnect(sender_id)
+		return
+	_server_broadcast_snapshot()
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_request_role(role_key: StringName) -> void:
+	if not _is_server_authority() or _session_service == null:
+		return
+	_server_handle_role_request(multiplayer.get_remote_sender_id(), role_key)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_set_ready(is_ready: bool) -> void:
+	if not _is_server_authority() or _session_service == null:
+		return
+	_server_handle_ready(multiplayer.get_remote_sender_id(), is_ready)
+
+
+## Ввод движения: не чаще 60 Гц, unreliable_ordered, отдельный канал 1.
+@rpc("any_peer", "call_remote", "unreliable_ordered", 1)
+func _rpc_move_input(input_seq: int, direction: Vector2) -> void:
+	if mode != Mode.HOST or phase != Phase.IN_SESSION or _movement_sim == null:
+		return
+	_apply_move_input(multiplayer.get_remote_sender_id(), input_seq, direction)
+
+
+## Боевое намерение героя: reliable, канал 0; отправитель берётся из get_remote_sender_id().
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_combat_action(action: String, payload: Dictionary) -> void:
+	if not _can_handle_combat_rpc():
+		return
+	_server_handle_combat_action(multiplayer.get_remote_sender_id(), action, payload)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_hero_swap_abilities(first: String, second: String) -> void:
+	if not _can_handle_hero_rpc():
+		return
+	_server_handle_hero_swap(multiplayer.get_remote_sender_id(), first, second)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_hero_set_gear_discarded(key: String, discarded: bool) -> void:
+	if not _can_handle_hero_rpc():
+		return
+	_server_handle_hero_gear_discarded(multiplayer.get_remote_sender_id(), key, discarded)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_hero_select_weapon(item_id: String) -> void:
+	if not _can_handle_hero_rpc():
+		return
+	_server_handle_hero_select_weapon(multiplayer.get_remote_sender_id(), item_id)
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_hero_confirm() -> void:
+	if not _can_handle_hero_rpc():
+		return
+	_server_handle_hero_confirm(multiplayer.get_remote_sender_id())
+
+
+@rpc("any_peer", "call_remote", "reliable")
+func _rpc_hero_item_action(action: String, uid: int) -> void:
+	if not _can_handle_hero_rpc():
+		return
+	_server_handle_hero_item_action(multiplayer.get_remote_sender_id(), action, uid)
+
+
+## --- RPC: сервер → клиенты (authority = peer 1) ---
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_sync_snapshot(new_snapshot: Dictionary) -> void:
+	if mode != Mode.CLIENT:
+		return
+	_update_snapshot(new_snapshot)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_join_rejected(reason: String) -> void:
+	if mode != Mode.CLIENT:
+		return
+	_finish_client_with_error(reason)
+
+
+@rpc("authority", "call_remote", "reliable")
+func _rpc_action_error(message: String) -> void:
+	if mode != Mode.CLIENT:
+		return
+	last_notice = message
+	error_occurred.emit(message)
+
+
+## Снапшот движения: ≈20 Гц, unreliable_ordered, отдельный канал 2.
+@rpc("authority", "call_remote", "unreliable_ordered", 2)
+func _rpc_world_snapshot(world_snapshot: Dictionary) -> void:
+	if mode != Mode.CLIENT or phase != Phase.IN_SESSION:
+		return
+	latest_world_snapshot = world_snapshot
+	world_state_changed.emit(world_snapshot)
+
+
+## Снапшот партии (черновики/герои): reliable, приходит после снапшота сессии.
+@rpc("authority", "call_remote", "reliable")
+func _rpc_sync_hero_roster(hero_roster_snapshot: Dictionary) -> void:
+	if mode != Mode.CLIENT or phase != Phase.IN_SESSION:
+		return
+	_apply_hero_roster(hero_roster_snapshot)
+
+
+## Снапшот боя (M1.4): reliable, канал 0; приходит после каждого изменения боя.
+@rpc("authority", "call_remote", "reliable")
+func _rpc_sync_encounter(encounter_snapshot: Dictionary) -> void:
+	if mode != Mode.CLIENT or phase != Phase.IN_SESSION:
+		return
+	_apply_encounter(encounter_snapshot)
+
+
+## --- Внутренние обработчики сервера ---
+
+func _server_handle_role_request(peer_id: int, role_key: StringName) -> void:
+	if _session_service == null:
+		return
+	var role_error: String = _session_service.set_role(peer_id, role_key)
+	if role_error != "":
+		_deliver_action_error(peer_id, role_error)
+		return
+	_server_broadcast_snapshot()
+
+
+func _server_handle_ready(peer_id: int, is_ready: bool) -> void:
+	if _session_service == null:
+		return
+	var ready_error: String = _session_service.set_ready(peer_id, is_ready)
+	if ready_error != "":
+		_deliver_action_error(peer_id, ready_error)
+		return
+	_server_broadcast_snapshot()
+
+
+func _server_handle_hero_swap(peer_id: int, first: String, second: String) -> void:
+	if _hero_roster == null:
+		return
+	_finish_hero_command(peer_id, _hero_roster.swap_abilities(peer_id, first, second))
+
+
+func _server_handle_hero_gear_discarded(peer_id: int, key: String, discarded: bool) -> void:
+	if _hero_roster == null:
+		return
+	_finish_hero_command(peer_id, _hero_roster.set_gear_discarded(peer_id, key, discarded))
+
+
+func _server_handle_hero_select_weapon(peer_id: int, item_id: String) -> void:
+	if _hero_roster == null:
+		return
+	_finish_hero_command(peer_id, _hero_roster.select_weapon(peer_id, item_id))
+
+
+func _server_handle_hero_confirm(peer_id: int) -> void:
+	if _hero_roster == null:
+		return
+	var result: Dictionary = _hero_roster.confirm_hero(peer_id)
+	if not bool(result.get("ok", false)):
+		_deliver_action_error(peer_id, str(result.get("error", "Не удалось создать героя")))
+		return
+	_broadcast_hero_roster()
+
+
+func _server_handle_hero_item_action(peer_id: int, action: String, uid: int) -> void:
+	if _hero_roster == null:
+		return
+	if _encounter != null and _encounter.is_active():
+		# В бою экипировку можно менять только в свой ход и до совершения действия.
+		var turn_error: String = _encounter.validate_equipment_change(peer_id)
+		if not turn_error.is_empty():
+			_deliver_action_error(peer_id, turn_error)
+			return
+		var error_message: String = _hero_roster.hero_item_action(peer_id, action, uid)
+		if not error_message.is_empty():
+			_deliver_action_error(peer_id, error_message)
+			return
+		_broadcast_hero_roster()
+		if _encounter != null and _encounter.is_active():
+			_broadcast_encounter()
+		return
+	_finish_hero_command(peer_id, _hero_roster.hero_item_action(peer_id, action, uid))
+
+
+func _finish_hero_command(peer_id: int, error_message: String) -> void:
+	if not error_message.is_empty():
+		_deliver_action_error(peer_id, error_message)
+		return
+	_broadcast_hero_roster()
+
+
+func _server_broadcast_snapshot() -> void:
+	if _session_service == null:
+		return
+	var new_snapshot: Dictionary = _session_service.get_snapshot()
+	if mode == Mode.HOST:
+		var recipients: Array = new_snapshot.get("participants", [])
+		for participant_variant: Variant in recipients:
+			var participant: Dictionary = participant_variant
+			var peer_id: int = int(participant.get("peer_id", 0))
+			if peer_id != HOST_PEER_ID:
+				rpc_id(peer_id, RPC_SYNC_SNAPSHOT, new_snapshot)
+	_update_snapshot(new_snapshot)
+
+
+func _broadcast_world_snapshot() -> void:
+	if _movement_sim == null or _session_service == null:
+		return
+	var world_snapshot: Dictionary = _movement_sim.build_snapshot()
+	latest_world_snapshot = world_snapshot
+	world_state_changed.emit(world_snapshot)
+	if mode != Mode.HOST:
+		return
+	var connected_peers: PackedInt32Array = multiplayer.get_peers()
+	var participants: Array = _session_service.get_snapshot().get("participants", [])
+	for participant_variant: Variant in participants:
+		var participant: Dictionary = participant_variant
+		var peer_id: int = int(participant.get("peer_id", 0))
+		if peer_id != HOST_PEER_ID and connected_peers.has(peer_id):
+			rpc_id(peer_id, RPC_WORLD_SNAPSHOT, world_snapshot)
+
+
+func _broadcast_hero_roster() -> void:
+	if _hero_roster == null:
+		return
+	var roster_snapshot: Dictionary = _hero_roster.get_snapshot()
+	_apply_hero_roster(roster_snapshot)
+	if mode != Mode.HOST:
+		return
+	var connected_peers: PackedInt32Array = multiplayer.get_peers()
+	var participants: Array = []
+	if _session_service != null:
+		participants = _session_service.get_snapshot().get("participants", [])
+	for participant_variant: Variant in participants:
+		var participant: Dictionary = participant_variant
+		var peer_id: int = int(participant.get("peer_id", 0))
+		if peer_id != HOST_PEER_ID and connected_peers.has(peer_id):
+			rpc_id(peer_id, RPC_SYNC_HERO_ROSTER, roster_snapshot)
+
+
+func _apply_hero_roster(roster_snapshot: Dictionary) -> void:
+	latest_hero_roster = roster_snapshot
+	hero_roster_changed.emit(roster_snapshot)
+
+
+func _can_request_hero_command() -> bool:
+	if mode == Mode.NONE or phase != Phase.IN_SESSION:
+		_report_local_error("Герой доступен только в активной сессии")
+		return false
+	return true
+
+
+func _can_handle_hero_rpc() -> bool:
+	return mode == Mode.HOST and phase == Phase.IN_SESSION and _hero_roster != null
+
+
+func _can_handle_combat_rpc() -> bool:
+	return mode == Mode.HOST and phase == Phase.IN_SESSION and _encounter != null
+
+
+## --- M1.4: серверные обработчики боя ---
+
+## Проверка зоны триггера встречи по позициям героев в исследовании (вызывается после шага движения).
+func _check_encounter_trigger() -> void:
+	if _encounter != null or _trigger_consumed or _hero_roster == null:
+		return
+	var definition: EncounterData = ContentDB.get_default_encounter()
+	if definition == null:
+		return
+	for participant_variant: Variant in _session_service.get_snapshot().get("participants", []):
+		var participant: Dictionary = participant_variant
+		if str(participant.get("role", "")) != SessionService.ROLE_PLAYER:
+			continue
+		var peer_id: int = int(participant.get("peer_id", 0))
+		var hero: KnaveHero = _hero_roster.get_hero(peer_id)
+		if hero == null or hero.hp <= 0:
+			continue
+		var state: HeroMotionState = _movement_sim.get_hero_state(peer_id)
+		if state == null:
+			continue
+		var cell: Vector2i = GridMetrics.world_to_cell(state.position)
+		if definition.is_cell_in_trigger(cell):
+			_start_encounter(definition)
+			return
+
+
+func _start_encounter(definition: EncounterData) -> bool:
+	if _encounter != null and _encounter.is_active():
+		return false
+	var positions: Dictionary = {}
+	for hero: KnaveHero in _hero_roster.get_heroes():
+		var state: HeroMotionState = _movement_sim.get_hero_state(hero.peer_id)
+		if state != null:
+			positions[hero.peer_id] = state.position
+	var encounter: Encounter = Encounter.new()
+	encounter.changed.connect(_on_encounter_changed)
+	var start_error: String = encounter.start(definition, _hero_roster, _hero_roster.get_dice(), positions)
+	if not start_error.is_empty():
+		_report_local_error(start_error)
+		return false
+	_encounter = encounter
+	_encounter_outcome_emitted = false
+	# Герои встают на боевые клетки; свободное движение и предсказание на паузе до конца боя.
+	for hero: KnaveHero in _hero_roster.get_heroes():
+		var combatant: Combatant = _encounter.get_hero_combatant(hero.peer_id)
+		if combatant == null:
+			continue
+		_movement_sim.place_hero(hero.peer_id, GridMetrics.cell_center(combatant.cell), combatant.yaw)
+	_broadcast_world_snapshot()
+	EventBus.encounter_started.emit(hash(definition.id))
+	EventBus.simulation_pause_changed.emit(true)
+	_broadcast_encounter()
+	# Находки у места встречи (книги заклинаний) меняют инвентарь героев — обновляем и ростер.
+	_broadcast_hero_roster()
+	return true
+
+
+func _on_encounter_changed() -> void:
+	if _encounter == null:
+		return
+	if _encounter.status == Encounter.Status.ENDED:
+		# Возвращаем героев в исследование на их боевые клетки (или фиксируем павших на месте).
+		if _movement_sim != null and _hero_roster != null:
+			for hero: KnaveHero in _hero_roster.get_heroes():
+				var combatant: Combatant = _encounter.get_hero_combatant(hero.peer_id)
+				if combatant == null:
+					continue
+				_movement_sim.place_hero(hero.peer_id, GridMetrics.cell_center(combatant.cell), combatant.yaw)
+			_movement_sim.reset_inputs()
+		if _trigger_consumed == false and _encounter_id_definition_oneshot():
+			_trigger_consumed = true
+		if not _encounter_outcome_emitted:
+			_encounter_outcome_emitted = true
+			EventBus.encounter_ended.emit(hash(_encounter.encounter_id), StringName(_encounter.outcome))
+			EventBus.simulation_pause_changed.emit(false)
+		_broadcast_world_snapshot()
+	_broadcast_encounter()
+	_broadcast_hero_roster()
+
+
+func _encounter_id_definition_oneshot() -> bool:
+	if _encounter == null:
+		return false
+	var definition: EncounterData = ContentDB.get_encounter(_encounter.encounter_id)
+	return definition == null or definition.one_shot
+
+
+func _broadcast_encounter() -> void:
+	if _encounter == null:
+		return
+	var encounter_snapshot: Dictionary = _encounter.get_snapshot()
+	_apply_encounter(encounter_snapshot)
+	if mode != Mode.HOST:
+		return
+	var connected_peers: PackedInt32Array = multiplayer.get_peers()
+	var participants: Array = []
+	if _session_service != null:
+		participants = _session_service.get_snapshot().get("participants", [])
+	for participant_variant: Variant in participants:
+		var participant: Dictionary = participant_variant
+		var peer_id: int = int(participant.get("peer_id", 0))
+		if peer_id != HOST_PEER_ID and connected_peers.has(peer_id):
+			rpc_id(peer_id, RPC_SYNC_ENCOUNTER, encounter_snapshot)
+
+
+func _apply_encounter(encounter_snapshot: Dictionary) -> void:
+	latest_encounter = encounter_snapshot
+	encounter_changed.emit(encounter_snapshot)
+
+
+func _server_handle_combat_action(peer_id: int, action: String, payload: Dictionary) -> void:
+	if phase != Phase.IN_SESSION:
+		_deliver_action_error(peer_id, "Сессия не активна")
+		return
+	if _encounter == null or not _encounter.is_active():
+		_deliver_action_error(peer_id, "Сейчас нет активного боя")
+		return
+	var action_error: String = ""
+	match action:
+		"move":
+			var to_value: Variant = payload.get("to", null)
+			if not (to_value is Vector2i):
+				action_error = "Некорректная клетка перемещения"
+			else:
+				action_error = _encounter.request_move(peer_id, to_value as Vector2i)
+		"attack":
+			action_error = _encounter.request_attack(peer_id, str(payload.get("target", "")))
+		"stunt":
+			action_error = _encounter.request_stunt(peer_id, str(payload.get("stunt", "")), str(payload.get("target", "")))
+		"cast":
+			action_error = _encounter.request_cast(peer_id, int(payload.get("uid", 0)), str(payload.get("target", "")))
+		"second_move":
+			action_error = _encounter.request_second_move(peer_id)
+		"end_turn":
+			action_error = _encounter.request_end_turn(peer_id)
+		_:
+			action_error = "Неизвестное боевое действие: %s" % action
+	if not action_error.is_empty():
+		_deliver_action_error(peer_id, action_error)
+
+
+func _deliver_action_error(peer_id: int, message: String) -> void:
+	if peer_id == HOST_PEER_ID:
+		_report_local_error(message)
+		return
+	rpc_id(peer_id, RPC_ACTION_ERROR, message)
+
+
+func _schedule_peer_disconnect(peer_id: int) -> void:
+	# Даём reliable-RPC с причиной отказа дойти до клиента, затем отключаем отклонённого.
+	var timer: SceneTreeTimer = get_tree().create_timer(0.25, true)
+	timer.timeout.connect(_disconnect_rejected_peer.bind(peer_id))
+
+
+func _disconnect_rejected_peer(peer_id: int) -> void:
+	if mode != Mode.HOST:
+		return
+	var current_peer: MultiplayerPeer = multiplayer.multiplayer_peer
+	if current_peer is ENetMultiplayerPeer:
+		var enet_peer: ENetMultiplayerPeer = current_peer as ENetMultiplayerPeer
+		if multiplayer.get_peers().has(peer_id):
+			enet_peer.disconnect_peer(peer_id)
+
+
+## --- Обновление состояния и синхронизация с UI/App ---
+
+func _update_snapshot(new_snapshot: Dictionary) -> void:
+	var previous_phase: Phase = phase
+	snapshot = new_snapshot
+	phase = _phase_from_snapshot(new_snapshot)
+	if mode == Mode.CLIENT and multiplayer.multiplayer_peer != null:
+		local_peer_id = multiplayer.get_unique_id()
+	_sync_app_role()
+	state_changed.emit(snapshot)
+	if phase == Phase.IN_SESSION and previous_phase != Phase.IN_SESSION:
+		session_started.emit({
+			"world_seed": int(snapshot.get("world_seed", 0)),
+			"world_id": str(snapshot.get("world_id", SessionService.DEFAULT_WORLD_ID)),
+			"local_peer_id": local_peer_id,
+			"local_role": get_local_role_string(),
+		})
+
+
+func _sync_app_role() -> void:
+	var participant: Dictionary = get_local_participant()
+	if participant.is_empty():
+		return
+	var role_string: String = str(participant.get("role", ""))
+	if role_string.is_empty():
+		return
+	App.set_role(GameRole.kind_from_key(StringName(role_string)))
+
+
+func _phase_from_snapshot(current_snapshot: Dictionary) -> Phase:
+	if current_snapshot.is_empty():
+		return Phase.OFFLINE
+	var phase_key: String = str(current_snapshot.get("phase", SessionService.PHASE_LOBBY))
+	if phase_key == SessionService.PHASE_IN_SESSION:
+		return Phase.IN_SESSION
+	return Phase.LOBBY
+
+
+## --- Сигналы MultiplayerAPI ---
+
+func _on_connected_to_server() -> void:
+	if mode != Mode.CLIENT:
+		return
+	local_peer_id = multiplayer.get_unique_id()
+	rpc_id(HOST_PEER_ID, RPC_JOIN_REQUEST, _pending_display_name, _pending_role_key)
+
+
+func _on_connection_failed() -> void:
+	if mode != Mode.CLIENT:
+		return
+	_finish_client_with_error("Не удалось подключиться к серверу")
+
+
+func _on_server_disconnected() -> void:
+	if mode != Mode.CLIENT:
+		return
+	_finish_client_with_error("Сессия завершена: хост закрыл сервер или связь потеряна")
+
+
+func _on_peer_disconnected(peer_id: int) -> void:
+	if mode != Mode.HOST or _session_service == null:
+		return
+	if _session_service.remove_participant(peer_id):
+		if _movement_sim != null:
+			_movement_sim.remove_hero(peer_id)
+		var roster_changed: bool = _hero_roster != null and _hero_roster.remove_player(peer_id)
+		var encounter_changed: bool = _encounter != null and _encounter.handle_peer_disconnected(peer_id)
+		_server_broadcast_snapshot()
+		if roster_changed and not encounter_changed:
+			_broadcast_hero_roster()
+
+
+func _on_connect_timeout(attempt_id: int) -> void:
+	if mode != Mode.CLIENT or phase != Phase.CONNECTING or attempt_id != _connect_attempt_id:
+		return
+	_finish_client_with_error("Сервер не ответил вовремя")
+
+
+## --- Служебное ---
+
+func _finish_client_with_error(reason: String) -> void:
+	_reset_connection()
+	last_notice = reason
+	session_ended.emit(reason, true)
+
+
+func _reset_connection() -> void:
+	mode = Mode.NONE
+	phase = Phase.OFFLINE
+	snapshot = {}
+	_session_service = null
+	_movement_sim = null
+	_hero_roster = null
+	_encounter = null
+	_encounter_outcome_emitted = false
+	_trigger_consumed = false
+	latest_world_snapshot = {}
+	latest_hero_roster = {}
+	latest_encounter = {}
+	_world_snapshot_accumulator = 0.0
+	local_peer_id = 0
+	_pending_display_name = ""
+	_pending_role_key = &""
+	_connect_attempt_id += 1
+	var old_peer: MultiplayerPeer = multiplayer.multiplayer_peer
+	multiplayer.multiplayer_peer = null
+	if old_peer != null:
+		old_peer.close()
+	if not App.is_server():
+		App.set_role(GameRole.Kind.PLAYER)
+
+
+func _report_local_error(message: String) -> void:
+	last_notice = message
+	error_occurred.emit(message)
+
+
+func _is_server_authority() -> bool:
+	return mode == Mode.HOST or (mode == Mode.NONE and OS.has_feature("dedicated_server"))
+
+
+func _normalize_role_key(role_key: StringName) -> StringName:
+	match String(role_key).to_lower():
+		"player":
+			return GameRole.KEY_PLAYER
+		"gm", "master":
+			return GameRole.KEY_GM
+		"observer", "spectator":
+			return GameRole.KEY_OBSERVER
+		_:
+			return &""

@@ -1,0 +1,633 @@
+extends Node3D
+## M1.2–M1.4: общий мир после старта лобби с синхронизируемым движением героев и пошаговым боем.
+## Спавнит placeholder-героев для игроков из авторитетного снапшота NetSession.
+## Локальный игрок: 8-way ввод относительно камеры + предсказание (LocalHeroPredictor),
+## сервер (NetSession + MovementSimulation) — источник правды. Удалённые герои плавно
+## интерполируются к последним снапшотам (≈20 Гц). Мастер и наблюдатель получают свободную камеру.
+## M1.3: панель HeroPanel показывает создание героя/лист героя/партию (клавиша C).
+## M1.4: бой v0 — отмеченная зона триггера, фигурки противников, панель CombatPanel (справа),
+## клик по подсвеченной клетке — перемещение; на время боя свободное движение и предсказание на паузе.
+
+const WORLD_HALF_CELLS: int = ArenaLayout.HALF_EXTENT
+const GROUND_LEVEL: float = 0.0
+const GRID_LINE_Y: float = 0.02
+const TRIGGER_MARKER_Y: float = 0.035
+const CAMERA_HERO_FOCUS_HEIGHT: float = 0.85
+const REMOTE_SMOOTHING: float = 14.0
+const COLOR_NOTICE_NORMAL: Color = Color(0.8, 0.86, 0.95, 1.0)
+const COLOR_NOTICE_ERROR: Color = Color(0.96, 0.57, 0.5, 1.0)
+
+@export_file("*.tscn") var main_menu_scene_path: String = ""
+@export var hero_scene: PackedScene
+
+@onready var _camera_rig: CameraRig = %CameraRig
+@onready var _heroes_root: Node3D = %Heroes
+@onready var _enemies_root: Node3D = %Enemies
+@onready var _hud: CanvasLayer = %HUD
+@onready var _session_label: Label = %SessionLabel
+@onready var _role_label: Label = %RoleLabel
+@onready var _notice_label: Label = %NoticeLabel
+@onready var _help_label: Label = %HelpLabel
+@onready var _leave_button: Button = %LeaveButton
+
+var _heroes: Dictionary = {}  # int peer_id -> HeroPlaceholder
+var _remote_targets: Dictionary = {}  # int peer_id -> { "position": Vector3, "yaw": float }
+var _enemies: Dictionary = {}  # String combatant_id -> HeroPlaceholder
+var _local_hero: HeroPlaceholder = null
+var _local_predictor: LocalHeroPredictor = null
+var _camera_target_peer_id: int = -1
+var _hero_panel: HeroPanel = null
+var _combat_panel: CombatPanel = null
+var _trigger_marker: Node3D = null
+var _combat_active: bool = false
+var _resync_after_combat: bool = false
+var _transitioning: bool = false
+
+
+func _ready() -> void:
+	if NetSession.phase != NetSession.Phase.IN_SESSION or NetSession.snapshot.is_empty():
+		_go_to_menu_deferred()
+		return
+	_build_environment()
+	_build_ground()
+	_build_grid_lines()
+	_build_props()
+	_build_trigger_marker()
+	_configure_camera_bounds()
+	_hero_panel = HeroPanel.new()
+	_hero_panel.name = "HeroPanel"
+	_hud.add_child(_hero_panel)
+	_combat_panel = CombatPanel.new()
+	_combat_panel.name = "CombatPanel"
+	_hud.add_child(_combat_panel)
+	_leave_button.pressed.connect(_on_leave_pressed)
+	NetSession.state_changed.connect(_on_state_changed)
+	NetSession.session_ended.connect(_on_session_ended)
+	NetSession.error_occurred.connect(_on_net_error)
+	NetSession.world_state_changed.connect(_on_world_state_changed)
+	NetSession.hero_roster_changed.connect(_on_hero_roster_changed)
+	NetSession.encounter_changed.connect(_on_encounter_changed)
+	_on_state_changed(NetSession.snapshot)
+	if not NetSession.latest_encounter.is_empty():
+		_on_encounter_changed(NetSession.latest_encounter)
+	if not NetSession.latest_world_snapshot.is_empty():
+		_on_world_state_changed(NetSession.latest_world_snapshot)
+
+
+func _process(delta: float) -> void:
+	_smooth_remote_heroes(delta)
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event.is_action_pressed(&"toggle_hero_panel") and not event.is_echo():
+		if _hero_panel != null:
+			_hero_panel.toggle_panel()
+		get_viewport().set_input_as_handled()
+		return
+	if _combat_active and event is InputEventMouseButton:
+		var mouse_event: InputEventMouseButton = event
+		if mouse_event.button_index == MOUSE_BUTTON_LEFT and mouse_event.pressed and not _camera_rig.is_free_mode():
+			var cell: Vector2i = _cell_under_screen_point(mouse_event.position)
+			if request_move_click(cell):
+				get_viewport().set_input_as_handled()
+
+
+## --- События сети ---
+
+func _on_hero_roster_changed(_roster: Dictionary) -> void:
+	if _transitioning:
+		return
+	if not _combat_active and not _resync_after_combat:
+		_sync_predictor_with_hero_state()
+	# Успешное действие с героем сбрасывает старую ошибку в HUD (панель обновляется сама).
+	_refresh_hud(NetSession.snapshot)
+
+
+func _on_state_changed(current_snapshot: Dictionary) -> void:
+	if _transitioning:
+		return
+	if str(current_snapshot.get("phase", "")) != SessionService.PHASE_IN_SESSION:
+		return
+	_sync_heroes()
+	_configure_camera_for_local()
+	_refresh_hud(current_snapshot)
+
+
+func _on_session_ended(_reason: String, _was_error: bool) -> void:
+	_go_to_menu_deferred()
+
+
+func _on_net_error(message: String) -> void:
+	_notice_label.text = message
+	_notice_label.add_theme_color_override("font_color", COLOR_NOTICE_ERROR)
+
+
+func _on_leave_pressed() -> void:
+	if _transitioning:
+		return
+	NetSession.leave_session()
+
+
+## --- Герои (M1.2) ---
+
+func _sync_heroes() -> void:
+	var players: Array[Dictionary] = NetSession.get_players()
+	var active_peer_ids: Array[int] = []
+	for participant: Dictionary in players:
+		var peer_id: int = int(participant.get("peer_id", 0))
+		active_peer_ids.append(peer_id)
+		if not _heroes.has(peer_id):
+			_heroes[peer_id] = _spawn_hero(participant)
+		else:
+			var existing: HeroPlaceholder = _heroes[peer_id]
+			if (
+				existing.player_slot != int(participant.get("slot", 0))
+				or existing.display_name != str(participant.get("name", ""))
+			):
+				existing.setup(participant)
+	for peer_key: Variant in _heroes.keys():
+		var existing_peer_id: int = int(peer_key)
+		if not active_peer_ids.has(existing_peer_id):
+			var removed_hero: HeroPlaceholder = _heroes[existing_peer_id]
+			_heroes.erase(existing_peer_id)
+			_remote_targets.erase(existing_peer_id)
+			if is_instance_valid(removed_hero):
+				removed_hero.queue_free()
+
+
+func _spawn_hero(participant: Dictionary) -> HeroPlaceholder:
+	var peer_id: int = int(participant.get("peer_id", 0))
+	var slot: int = clampi(int(participant.get("slot", 1)), 1, HeroSpawnLayout.SPAWN_CELLS.size())
+	var hero: HeroPlaceholder = _instantiate_placeholder()
+	hero.name = "Hero_%d" % peer_id
+	_heroes_root.add_child(hero)
+	hero.global_position = HeroSpawnLayout.spawn_position(slot)
+	hero.rotation = Vector3(0.0, HeroSpawnLayout.spawn_yaw(slot), 0.0)
+	hero.setup(participant)
+	_remote_targets[peer_id] = {
+		"position": hero.global_position,
+		"yaw": hero.rotation.y,
+	}
+	return hero
+
+
+func _instantiate_placeholder() -> HeroPlaceholder:
+	var placeholder: HeroPlaceholder = null
+	if hero_scene != null:
+		placeholder = hero_scene.instantiate() as HeroPlaceholder
+	if placeholder == null:
+		push_error("WorldScene: hero_scene не назначена или не является HeroPlaceholder")
+		placeholder = HeroPlaceholder.new()
+	return placeholder
+
+
+func _configure_camera_for_local() -> void:
+	var local_role: String = NetSession.get_local_role_string()
+	var local_peer_id: int = NetSession.local_peer_id
+	if local_role == SessionService.ROLE_PLAYER:
+		_local_hero = _heroes.get(local_peer_id) as HeroPlaceholder
+		if _local_hero != null:
+			_camera_rig.follow_enabled = true
+			if _camera_target_peer_id != local_peer_id:
+				_camera_rig.set_follow_target(_local_hero, true)
+				_camera_target_peer_id = local_peer_id
+			else:
+				_camera_rig.set_follow_target(_local_hero, false)
+			_ensure_local_predictor(local_peer_id)
+		else:
+			_configure_camera_for_non_player(local_peer_id)
+	else:
+		_configure_camera_for_non_player(local_peer_id)
+
+
+func _ensure_local_predictor(local_peer_id: int) -> void:
+	if _local_predictor != null or _local_hero == null:
+		return
+	var local_participant: Dictionary = NetSession.get_local_participant()
+	var slot: int = int(local_participant.get("slot", 1))
+	_local_predictor = LocalHeroPredictor.new()
+	_local_predictor.name = "LocalHeroPredictor"
+	add_child(_local_predictor)
+	_local_predictor.configure(_local_hero, _camera_rig, local_peer_id, slot)
+	if _combat_active:
+		_local_predictor.set_active(false)
+	else:
+		_sync_predictor_with_hero_state()
+
+
+func _configure_camera_for_non_player(local_peer_id: int) -> void:
+	_local_hero = null
+	if _camera_target_peer_id != local_peer_id:
+		_camera_rig.follow_enabled = false
+		_camera_rig.set_follow_target(null, false)
+		_camera_rig.set_free_mode(true)
+		_camera_target_peer_id = local_peer_id
+
+
+## Герой без сознания/погибший (HP ≤ 0) не двигается в исследовании: предсказание на паузе.
+func _sync_predictor_with_hero_state() -> void:
+	if _local_predictor == null:
+		return
+	var can_move: bool = _local_hero_can_move()
+	if not can_move:
+		if _local_predictor.is_active():
+			_local_predictor.set_active(false)
+		return
+	if not _local_predictor.is_active():
+		var heroes_state: Dictionary = NetSession.latest_world_snapshot.get("heroes", {})
+		if heroes_state.has(_local_predictor.peer_id) and heroes_state[_local_predictor.peer_id] is Dictionary:
+			_local_predictor.resync_from_snapshot(heroes_state[_local_predictor.peer_id] as Dictionary)
+		_local_predictor.set_active(true)
+
+
+func _local_hero_can_move() -> bool:
+	if _local_predictor == null:
+		return false
+	var heroes: Dictionary = NetSession.latest_hero_roster.get("heroes", {})
+	var entry: Dictionary = heroes.get(_local_predictor.peer_id, {}) as Dictionary
+	if entry.is_empty():
+		# Герой ещё не подтверждён (черновик) — движение в исследовании доступно.
+		return true
+	return int(entry.get("hp", 1)) > 0
+
+
+func _on_world_state_changed(world_snapshot: Dictionary) -> void:
+	if _transitioning:
+		return
+	if _resync_after_combat:
+		_resync_after_combat = false
+		_resume_after_combat(world_snapshot)
+		return
+	if _combat_active:
+		return
+	var heroes_state: Dictionary = world_snapshot.get("heroes", {})
+	for peer_key: Variant in heroes_state.keys():
+		var peer_id: int = int(peer_key)
+		if not _heroes.has(peer_id):
+			continue
+		if _local_predictor != null and _local_predictor.is_active() and peer_id == _local_predictor.peer_id:
+			continue
+		var entry_variant: Variant = heroes_state[peer_key]
+		if not (entry_variant is Dictionary):
+			continue
+		var entry: Dictionary = entry_variant
+		var position_value: Variant = entry.get("p", Vector3.ZERO)
+		if not (position_value is Vector3):
+			continue
+		_remote_targets[peer_id] = {
+			"position": position_value,
+			"yaw": float(entry.get("yaw", 0.0)),
+		}
+
+
+## После боя: синхронизировать предсказание с первым пост-боевым снапшотом мира и возобновить движение.
+func _resume_after_combat(world_snapshot: Dictionary) -> void:
+	if _local_predictor == null:
+		return
+	var heroes_state: Dictionary = world_snapshot.get("heroes", {})
+	var own_variant: Variant = heroes_state.get(_local_predictor.peer_id, null)
+	if own_variant is Dictionary:
+		_local_predictor.resync_from_snapshot(own_variant as Dictionary)
+	_local_predictor.set_active(_local_hero_can_move())
+
+
+func _smooth_remote_heroes(delta: float) -> void:
+	if _remote_targets.is_empty():
+		return
+	var weight: float = 1.0 - exp(-REMOTE_SMOOTHING * delta)
+	for peer_key: Variant in _remote_targets.keys():
+		var peer_id: int = int(peer_key)
+		if _local_predictor != null and _local_predictor.is_active() and peer_id == _local_predictor.peer_id:
+			continue
+		var hero_variant: Variant = _heroes.get(peer_id)
+		if not (hero_variant is HeroPlaceholder):
+			continue
+		var hero: HeroPlaceholder = hero_variant
+		var target: Dictionary = _remote_targets[peer_id]
+		var target_position: Vector3 = target["position"]
+		hero.global_position = hero.global_position.lerp(target_position, weight)
+		hero.rotation.y = lerp_angle(hero.rotation.y, float(target["yaw"]), weight)
+
+
+## --- Бой (M1.4) ---
+
+func _on_encounter_changed(encounter_snapshot: Dictionary) -> void:
+	if _transitioning:
+		return
+	_apply_encounter_snapshot(encounter_snapshot)
+
+
+func _apply_encounter_snapshot(snapshot: Dictionary) -> void:
+	var snapshot_status: String = str(snapshot.get("status", Encounter.STATUS_IDLE))
+	if snapshot_status == Encounter.STATUS_IDLE or snapshot.is_empty():
+		return
+	if _trigger_marker != null:
+		_trigger_marker.visible = false
+	var combatants: Dictionary = snapshot.get("combatants", {})
+	var order: Array = snapshot.get("order", [])
+	_sync_enemies(combatants, order)
+	for id_variant: Variant in order:
+		var c_variant: Variant = combatants.get(str(id_variant), null)
+		if not (c_variant is Dictionary):
+			continue
+		var c: Dictionary = c_variant
+		if str(c.get("kind", "")) != Combatant.KIND_HERO:
+			continue
+		var peer_id: int = int(c.get("peer_id", 0))
+		_remote_targets[peer_id] = {
+			"position": GridMetrics.cell_center(c.get("cell", Vector2i.ZERO) as Vector2i),
+			"yaw": float(c.get("yaw", 0.0)),
+		}
+	if snapshot_status == Encounter.STATUS_ACTIVE:
+		if not _combat_active:
+			_combat_active = true
+			_resync_after_combat = false
+			if _local_predictor != null:
+				_local_predictor.set_active(false)
+			if _hero_panel != null:
+				_hero_panel.hide_panel()
+		_refresh_hud(NetSession.snapshot)
+	elif snapshot_status == Encounter.STATUS_ENDED:
+		if _combat_active:
+			_combat_active = false
+			_resync_after_combat = true
+		elif _hero_panel != null:
+			# Бой закончился в том же тике, что и начался (например, поражение в первом же раунде):
+			# панель героя прячем, чтобы не перекрывала итог и журнал боя.
+			_hero_panel.hide_panel()
+		_refresh_hud(NetSession.snapshot)
+
+
+func _sync_enemies(combatants: Dictionary, order: Array) -> void:
+	var active_ids: Array[String] = []
+	for id_variant: Variant in order:
+		var c_id: String = str(id_variant)
+		var c_variant: Variant = combatants.get(c_id, null)
+		if not (c_variant is Dictionary):
+			continue
+		var c: Dictionary = c_variant
+		if str(c.get("kind", "")) != Combatant.KIND_ENEMY:
+			continue
+		active_ids.append(c_id)
+		var node: HeroPlaceholder = _enemies.get(c_id) as HeroPlaceholder
+		if node == null:
+			node = _instantiate_placeholder()
+			node.name = "Enemy_%s" % c_id.replace(":", "_")
+			_enemies_root.add_child(node)
+			node.setup_enemy(c_id, str(c.get("name", "Противник")), bool(c.get("is_leader", false)))
+			_enemies[c_id] = node
+		var cell: Vector2i = c.get("cell", Vector2i.ZERO)
+		node.global_position = GridMetrics.cell_center(cell)
+		node.rotation.y = float(c.get("yaw", 0.0))
+		var fled: bool = bool(c.get("fled", false))
+		var alive: bool = bool(c.get("alive", true))
+		var conscious: bool = bool(c.get("conscious", true))
+		var label_text: String = str(c.get("name", "Противник"))
+		if bool(c.get("is_leader", false)):
+			label_text = "★ " + label_text
+		label_text += " · HP %d/%d" % [int(c.get("hp", 0)), int(c.get("max_hp", 0))]
+		if fled:
+			label_text += " · бежит"
+		elif not alive:
+			label_text += " · мёртв"
+		elif not conscious:
+			label_text += " · без сознания"
+		elif bool(c.get("asleep", false)):
+			label_text += " · спит"
+		node.update_enemy_view(label_text, not alive or not conscious, fled or not alive)
+	# Противники, которых нет в новом бою (например, после нового триггера), убираются.
+	for existing_key: Variant in _enemies.keys():
+		var existing_id: String = str(existing_key)
+		if not active_ids.has(existing_id):
+			var stale: HeroPlaceholder = _enemies[existing_id] as HeroPlaceholder
+			_enemies.erase(existing_id)
+			if is_instance_valid(stale):
+				stale.queue_free()
+
+
+## Клик по клетке во время боя: перемещение, если клетка входит в список достижимых для локального героя.
+func request_move_click(cell: Vector2i) -> bool:
+	if not _combat_active:
+		return false
+	var snapshot: Dictionary = NetSession.latest_encounter
+	if str(snapshot.get("status", "")) != Encounter.STATUS_ACTIVE:
+		return false
+	var combatants: Dictionary = snapshot.get("combatants", {})
+	var local_id: String = "hero:%d" % NetSession.local_peer_id
+	var local_variant: Variant = combatants.get(local_id, null)
+	if not (local_variant is Dictionary):
+		return false
+	var local: Dictionary = local_variant
+	if not bool(local.get("can_act", false)):
+		return false
+	var reachable: Array = local.get("reachable", [])
+	for cell_variant: Variant in reachable:
+		if cell_variant is Vector2i and (cell_variant as Vector2i) == cell:
+			NetSession.combat_move(cell)
+			return true
+	return false
+
+
+func _cell_under_screen_point(screen_point: Vector2) -> Vector2i:
+	var camera: Camera3D = _camera_rig.get_node_or_null("%Camera") as Camera3D
+	if camera == null:
+		return Vector2i(9999, 9999)
+	var origin: Vector3 = camera.project_ray_origin(screen_point)
+	var direction: Vector3 = camera.project_ray_normal(screen_point)
+	if absf(direction.y) <= 0.00001:
+		return Vector2i(9999, 9999)
+	var distance: float = -origin.y / direction.y
+	if distance < 0.0:
+		return Vector2i(9999, 9999)
+	return GridMetrics.world_to_cell(origin + direction * distance)
+
+
+func _build_trigger_marker() -> void:
+	_trigger_marker = Node3D.new()
+	_trigger_marker.name = "TriggerMarker"
+	add_child(_trigger_marker)
+	var definition: EncounterData = ContentDB.get_default_encounter()
+	if definition == null:
+		return
+	var marker_mesh: PlaneMesh = PlaneMesh.new()
+	var marker_size: float = GridMetrics.CELL_METERS * 0.84
+	marker_mesh.size = Vector2(marker_size, marker_size)
+	var marker_material: StandardMaterial3D = StandardMaterial3D.new()
+	marker_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	marker_material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	marker_material.albedo_color = Color(0.95, 0.36, 0.26, 0.42)
+	marker_mesh.material = marker_material
+	for cell: Vector2i in definition.trigger_cells():
+		if not ArenaLayout.is_walkable(cell):
+			continue
+		var instance: MeshInstance3D = MeshInstance3D.new()
+		instance.name = "TriggerCell_%d_%d" % [cell.x, cell.y]
+		instance.mesh = marker_mesh
+		instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		var center: Vector3 = GridMetrics.cell_center(cell)
+		instance.position = Vector3(center.x, TRIGGER_MARKER_Y, center.z)
+		_trigger_marker.add_child(instance)
+
+
+## --- HUD ---
+
+func _refresh_hud(current_snapshot: Dictionary) -> void:
+	var world_id: String = str(current_snapshot.get("world_id", SessionService.DEFAULT_WORLD_ID))
+	var seed_value: int = int(current_snapshot.get("world_seed", 0))
+	var connected_count: int = int(current_snapshot.get("connected_count", 0))
+	_session_label.text = "M1.4 · Мир: %s · seed %d · участников: %d" % [world_id, seed_value, connected_count]
+
+	var local_participant: Dictionary = NetSession.get_local_participant()
+	var local_role: String = str(local_participant.get("role", "player"))
+	var local_slot: int = int(local_participant.get("slot", 0))
+	var local_name: String = str(local_participant.get("name", "—"))
+	var role_color: Color = HeroPalette.role_color(local_role, local_slot)
+	if _combat_active:
+		var encounter_name: String = str(NetSession.latest_encounter.get("display_name", "Бой"))
+		_notice_label.text = "Бой: %s. Панель боя справа: атака, трюки, заклинания и завершение хода." % encounter_name
+		_help_label.text = "Бой: клик по подсвеченной клетке — перемещение · кнопки действий — на панели справа · C — панель героя (экипировка)"
+	elif local_role == SessionService.ROLE_PLAYER:
+		_role_label.text = "Вы: Игрок %d · %s" % [local_slot, local_name]
+		_notice_label.text = "M1.4: создайте героя в панели слева (C). Красная зона у северной стены запускает бой с патрулём гоблинов."
+		_help_label.text = "WASD — движение · Tab — Follow / Free · колесо — зум · C — панель героя"
+	elif local_role == SessionService.ROLE_GM:
+		_role_label.text = "Вы: Мастер · %s" % local_name
+		_notice_label.text = "Режим Мастера: камера свободна, бой идёт на панели справа. GM-консоль появится на этапе M1.5."
+		_help_label.text = "Свободная камера: WASD или СКМ + мышь — панорамирование · колесо — зум · C — панель партии"
+	else:
+		_role_label.text = "Вы: Наблюдатель · %s" % local_name
+		_notice_label.text = "Режим наблюдателя: камера свободна, бой идёт на панели справа."
+		_help_label.text = "Свободная камера: WASD или СКМ + мышь — панорамирование · колесо — зум · C — панель партии"
+	_role_label.add_theme_color_override("font_color", role_color.lightened(0.2))
+	_notice_label.add_theme_color_override("font_color", COLOR_NOTICE_NORMAL)
+	_leave_button.text = "Закрыть сессию" if NetSession.is_host() else "Покинуть сессию"
+
+
+func _configure_camera_bounds() -> void:
+	var half_extent: float = (float(WORLD_HALF_CELLS) + 0.5) * GridMetrics.CELL_METERS
+	_camera_rig.pan_bounds_min = Vector2(-half_extent, -half_extent)
+	_camera_rig.pan_bounds_max = Vector2(half_extent, half_extent)
+	_camera_rig.follow_focus_offset = Vector3(0.0, CAMERA_HERO_FOCUS_HEIGHT, 0.0)
+
+
+func _go_to_menu_deferred() -> void:
+	if _transitioning:
+		return
+	if main_menu_scene_path.is_empty():
+		push_error("WorldScene: main_menu_scene_path не назначен")
+		return
+	_transitioning = true
+	get_tree().call_deferred("change_scene_to_file", main_menu_scene_path)
+
+
+## --- Greybox-окружение (декор и препятствия строятся из ArenaLayout — общего источника правды с боем) ---
+
+func _build_environment() -> void:
+	var environment: Environment = Environment.new()
+	environment.background_mode = Environment.BG_COLOR
+	environment.background_color = Color(0.055, 0.07, 0.1, 1.0)
+	environment.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	environment.ambient_light_color = Color(0.52, 0.6, 0.78, 1.0)
+	environment.ambient_light_energy = 0.55
+	environment.tonemap_mode = Environment.TONE_MAPPER_FILMIC
+
+	var world_environment: WorldEnvironment = WorldEnvironment.new()
+	world_environment.name = "WorldEnvironment"
+	world_environment.environment = environment
+	add_child(world_environment)
+
+	var sun: DirectionalLight3D = DirectionalLight3D.new()
+	sun.name = "Sun"
+	sun.rotation_degrees = Vector3(-55.0, -35.0, 0.0)
+	sun.light_color = Color(1.0, 0.93, 0.82, 1.0)
+	sun.light_energy = 1.25
+	sun.shadow_enabled = true
+	sun.directional_shadow_max_distance = 70.0
+	add_child(sun)
+
+
+func _build_ground() -> void:
+	var ground_side: float = float(WORLD_HALF_CELLS * 2 + 1) * GridMetrics.CELL_METERS
+	var plane_mesh: PlaneMesh = PlaneMesh.new()
+	plane_mesh.size = Vector2(ground_side, ground_side)
+
+	var ground_material: StandardMaterial3D = StandardMaterial3D.new()
+	ground_material.albedo_color = Color(0.15, 0.18, 0.23, 1.0)
+	ground_material.roughness = 0.95
+	ground_material.metallic = 0.0
+	plane_mesh.material = ground_material
+
+	var ground: MeshInstance3D = MeshInstance3D.new()
+	ground.name = "Ground"
+	ground.mesh = plane_mesh
+	ground.position = Vector3(0.0, GROUND_LEVEL, 0.0)
+	add_child(ground)
+
+
+func _build_grid_lines() -> void:
+	var half_extent: float = (float(WORLD_HALF_CELLS) + 0.5) * GridMetrics.CELL_METERS
+	var line_count: int = WORLD_HALF_CELLS * 2 + 2
+
+	var grid_material: StandardMaterial3D = StandardMaterial3D.new()
+	grid_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	grid_material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	grid_material.albedo_color = Color(0.62, 0.72, 0.86, 0.36)
+
+	var grid_mesh: ImmediateMesh = ImmediateMesh.new()
+	grid_mesh.surface_begin(Mesh.PRIMITIVE_LINES, grid_material)
+	for index: int in range(line_count):
+		var offset: float = (-float(WORLD_HALF_CELLS) - 0.5 + float(index)) * GridMetrics.CELL_METERS
+		grid_mesh.surface_add_vertex(Vector3(offset, GRID_LINE_Y, -half_extent))
+		grid_mesh.surface_add_vertex(Vector3(offset, GRID_LINE_Y, half_extent))
+		grid_mesh.surface_add_vertex(Vector3(-half_extent, GRID_LINE_Y, offset))
+		grid_mesh.surface_add_vertex(Vector3(half_extent, GRID_LINE_Y, offset))
+	grid_mesh.surface_end()
+
+	var grid_instance: MeshInstance3D = MeshInstance3D.new()
+	grid_instance.name = "GridLines"
+	grid_instance.mesh = grid_mesh
+	grid_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(grid_instance)
+
+
+func _build_props() -> void:
+	var stone_material: StandardMaterial3D = StandardMaterial3D.new()
+	stone_material.albedo_color = Color(0.34, 0.37, 0.42, 1.0)
+	stone_material.roughness = 0.88
+
+	var crate_material: StandardMaterial3D = StandardMaterial3D.new()
+	crate_material.albedo_color = Color(0.48, 0.32, 0.19, 1.0)
+	crate_material.roughness = 0.82
+
+	var props_root: Node3D = Node3D.new()
+	props_root.name = "Props"
+	add_child(props_root)
+
+	# Колонны по углам площади.
+	for cell: Vector2i in ArenaLayout.COLUMN_CELLS:
+		_add_block(props_root, cell, Vector3(0.95, 2.4, 0.95), stone_material)
+
+	# Стены по краям (каждая занимает 3 клетки в длину — см. ArenaLayout.WALL_CELLS).
+	_add_block(props_root, Vector2i(7, 0), Vector3(GridMetrics.CELL_METERS * 0.45, 2.2, GridMetrics.CELL_METERS * 3.0), stone_material)
+	_add_block(props_root, Vector2i(-7, 0), Vector3(GridMetrics.CELL_METERS * 0.45, 2.2, GridMetrics.CELL_METERS * 3.0), stone_material)
+	_add_block(props_root, Vector2i(0, -7), Vector3(GridMetrics.CELL_METERS * 3.0, 2.2, GridMetrics.CELL_METERS * 0.45), stone_material)
+	_add_block(props_root, Vector2i(0, 7), Vector3(GridMetrics.CELL_METERS * 3.0, 2.2, GridMetrics.CELL_METERS * 0.45), stone_material)
+
+	# Центральный постамент и ящики (не на клетках спавна).
+	for cell: Vector2i in ArenaLayout.PEDESTAL_CELLS:
+		_add_block(props_root, cell, Vector3(GridMetrics.CELL_METERS * 1.2, 0.9, GridMetrics.CELL_METERS * 1.2), stone_material)
+	for cell: Vector2i in ArenaLayout.CRATE_CELLS:
+		_add_block(props_root, cell, Vector3(0.9, 0.65, 0.9), crate_material)
+
+
+func _add_block(parent: Node3D, cell: Vector2i, size: Vector3, material: StandardMaterial3D) -> void:
+	var box_mesh: BoxMesh = BoxMesh.new()
+	box_mesh.size = size
+	box_mesh.material = material
+
+	var block: MeshInstance3D = MeshInstance3D.new()
+	block.name = "Block_%d_%d" % [cell.x, cell.y]
+	block.mesh = box_mesh
+	var center: Vector3 = GridMetrics.cell_center(cell)
+	block.position = Vector3(center.x, GROUND_LEVEL + size.y * 0.5, center.z)
+	parent.add_child(block)

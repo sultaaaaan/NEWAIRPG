@@ -1,0 +1,227 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://src/ui/lobby/lobby.gd" id="1_lobby"]
+
+[sub_resource type="StyleBoxFlat" id="StyleBox_panel"]
+content_margin_left = 20.0
+content_margin_top = 18.0
+content_margin_right = 20.0
+content_margin_bottom = 18.0
+bg_color = Color(0.086, 0.104, 0.14, 1)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.23, 0.28, 0.37, 1)
+corner_radius_top_left = 10
+corner_radius_top_right = 10
+corner_radius_bottom_right = 10
+corner_radius_bottom_left = 10
+
+[node name="Lobby" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_lobby")
+world_scene_path = "res://scenes/world.tscn"
+main_menu_scene_path = "res://scenes/main_menu.tscn"
+
+[node name="Background" type="ColorRect" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+color = Color(0.054902, 0.0666667, 0.0862745, 1)
+
+[node name="Margin" type="MarginContainer" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+theme_override_constants/margin_left = 46
+theme_override_constants/margin_top = 28
+theme_override_constants/margin_right = 46
+theme_override_constants/margin_bottom = 26
+
+[node name="Root" type="VBoxContainer" parent="Margin"]
+layout_mode = 2
+theme_override_constants/separation = 12
+
+[node name="Header" type="HBoxContainer" parent="Margin/Root"]
+layout_mode = 2
+theme_override_constants/separation = 14
+
+[node name="Title" type="Label" parent="Margin/Root/Header"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.921569, 0.85098, 0.682353, 1)
+theme_override_font_sizes/font_size = 44
+text = "Лобби"
+
+[node name="HeaderSpacer" type="Control" parent="Margin/Root/Header"]
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="SessionInfoLabel" type="Label" parent="Margin/Root/Header"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.56, 0.63, 0.73, 1)
+theme_override_font_sizes/font_size = 15
+text = "M1.1 · хост · порт 24565"
+vertical_alignment = 1
+
+[node name="LeaveButton" type="Button" parent="Margin/Root/Header"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(200, 42)
+layout_mode = 2
+theme_override_font_sizes/font_size = 16
+text = "Выйти из лобби"
+
+[node name="SummaryLabel" type="Label" parent="Margin/Root"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.84, 0.78, 0.64, 1)
+theme_override_font_sizes/font_size = 19
+text = "Игроки: 1/4 · Мастер: свободен · Участники: 1/5"
+
+[node name="Main" type="HBoxContainer" parent="Margin/Root"]
+layout_mode = 2
+size_flags_vertical = 3
+theme_override_constants/separation = 18
+
+[node name="ParticipantsPanel" type="PanelContainer" parent="Margin/Root/Main"]
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 3
+size_flags_stretch_ratio = 1.45
+theme_override_styles/panel = SubResource("StyleBox_panel")
+
+[node name="ParticipantsBox" type="VBoxContainer" parent="Margin/Root/Main/ParticipantsPanel"]
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="ParticipantsTitle" type="Label" parent="Margin/Root/Main/ParticipantsPanel/ParticipantsBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.92, 0.94, 0.97, 1)
+theme_override_font_sizes/font_size = 24
+text = "Участники"
+
+[node name="ParticipantsHint" type="Label" parent="Margin/Root/Main/ParticipantsPanel/ParticipantsBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.6, 0.66, 0.75, 1)
+theme_override_font_sizes/font_size = 14
+text = "До 4 игроков и 1 Мастера. Наблюдатели занимают оставшиеся места — всего до 5 участников."
+autowrap_mode = 3
+
+[node name="ParticipantsList" type="VBoxContainer" parent="Margin/Root/Main/ParticipantsPanel/ParticipantsBox"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_vertical = 3
+theme_override_constants/separation = 8
+
+[node name="ActionsPanel" type="PanelContainer" parent="Margin/Root/Main"]
+custom_minimum_size = Vector2(430, 0)
+layout_mode = 2
+size_flags_vertical = 3
+theme_override_styles/panel = SubResource("StyleBox_panel")
+
+[node name="ActionsBox" type="VBoxContainer" parent="Margin/Root/Main/ActionsPanel"]
+layout_mode = 2
+theme_override_constants/separation = 9
+
+[node name="ActionsTitle" type="Label" parent="Margin/Root/Main/ActionsPanel/ActionsBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.92, 0.94, 0.97, 1)
+theme_override_font_sizes/font_size = 24
+text = "Ваши действия"
+
+[node name="LocalRoleLabel" type="Label" parent="Margin/Root/Main/ActionsPanel/ActionsBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.95, 0.62, 0.24, 1)
+theme_override_font_sizes/font_size = 20
+text = "Вы: Игрок 1"
+
+[node name="RoleHint" type="Label" parent="Margin/Root/Main/ActionsPanel/ActionsBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.6, 0.66, 0.75, 1)
+theme_override_font_sizes/font_size = 14
+text = "Сменить роль (если место свободно):"
+autowrap_mode = 3
+
+[node name="RoleButtons" type="HBoxContainer" parent="Margin/Root/Main/ActionsPanel/ActionsBox"]
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="RolePlayerButton" type="Button" parent="Margin/Root/Main/ActionsPanel/ActionsBox/RoleButtons"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 40)
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_font_sizes/font_size = 15
+text = "Игрок"
+
+[node name="RoleGmButton" type="Button" parent="Margin/Root/Main/ActionsPanel/ActionsBox/RoleButtons"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 40)
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_font_sizes/font_size = 15
+text = "Мастер"
+
+[node name="RoleObserverButton" type="Button" parent="Margin/Root/Main/ActionsPanel/ActionsBox/RoleButtons"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 40)
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_font_sizes/font_size = 15
+text = "Наблюдатель"
+
+[node name="ReadyButton" type="Button" parent="Margin/Root/Main/ActionsPanel/ActionsBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 44)
+layout_mode = 2
+theme_override_font_sizes/font_size = 17
+toggle_mode = true
+text = "Я готов"
+
+[node name="StartButton" type="Button" parent="Margin/Root/Main/ActionsPanel/ActionsBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 48)
+layout_mode = 2
+theme_override_font_sizes/font_size = 19
+text = "Начать игру"
+
+[node name="StartHint" type="Label" parent="Margin/Root/Main/ActionsPanel/ActionsBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.62, 0.67, 0.75, 1)
+theme_override_font_sizes/font_size = 14
+text = "Ожидаем готовность участников."
+autowrap_mode = 3
+
+[node name="ActionsSpacer" type="Control" parent="Margin/Root/Main/ActionsPanel/ActionsBox"]
+layout_mode = 2
+size_flags_vertical = 3
+
+[node name="StatusLabel" type="Label" parent="Margin/Root/Main/ActionsPanel/ActionsBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 46)
+layout_mode = 2
+theme_override_colors/font_color = Color(0.7, 0.76, 0.85, 1)
+theme_override_font_sizes/font_size = 14
+text = "Роль можно менять, пока лобби не стартовало."
+autowrap_mode = 3
+
+[node name="Footer" type="Label" parent="Margin/Root"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.44, 0.5, 0.6, 1)
+theme_override_font_sizes/font_size = 13
+text = "M1.1–M1.2 · сессия, роли и синхронизация движения · старт переведёт всех участников в мир (Crossroads)"

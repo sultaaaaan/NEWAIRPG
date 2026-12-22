@@ -1,0 +1,23 @@
+[gd_resource type="Resource" script_class="EnemyData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/combat/enemy_data.gd" id="1_enemy"]
+
+[resource]
+script = ExtResource("1_enemy")
+id = "goblin"
+display_name = "Гоблин"
+description = "Мелкий гоблин с кривой саблей. HD 1: HP 4, защита брони 12, атака +1, урон d6, мораль 7."
+hd = 1
+hp = 4
+armor_class = 12
+armor_quality = 2
+attack_bonus = 1
+damage_sides = 6
+attack_mode = "melee"
+range_cells = 1
+speed_cells = 8
+morale = 7
+is_leader = false
+weapon_name = "кривая сабля"
+weapon_quality = 3
+tags = Array[String](["goblinoid"])

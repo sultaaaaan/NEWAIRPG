@@ -1,0 +1,1417 @@
+class_name Encounter
+extends RefCounted
+## Серверная пошаговая встреча по Knave (M1.4, бой v0).
+## Владеет раундом, групповой инициативой d6, ресурсами хода (movement_left, action_used),
+## бросками (через KnaveDice → журнал), состояниями, моралью и исходом боя.
+## Клиенты только присылают намерения; Encounter меняет состояние и испускает changed,
+## а NetSession рассылает полный снапшот get_snapshot().
+##
+## Правила v0 (см. docs/RULES_KNAVE.md §13 и docs/adr/0003-combat-v0.md):
+## - сетка 5 футов, 4-связность (без диагоналей), дистанция — манхэттенская;
+## - инициатива: d6 в начале каждого раунда, 1–3 — противники, 4–6 — герои;
+## - у героя за раунд: перемещение (8 клеток) и одно действие: атака, второе перемещение,
+##   трюк, заклинание или завершение хода; порядок героев в фазе свободный;
+## - атака: d20 + STR (ближняя) / WIS (дальняя) строго > защиты брони; урон — кость оружия;
+##   natural 20 — доп. кость урона и −1 качество брони цели; natural 1 — −1 качество оружия;
+## - трюки: «Сбить с ног» (STR против STR), «Обезоружить» (STR против DEX), «Толкнуть» (STR против STR);
+## - заклинания: книга в обеих руках, 1 раз за встречу; «Сон», «Оберег», «Ускорение»;
+## - мораль: 2d6 строго выше рейтинга — противник бежит (автотриггеры: половина отряда,
+##   гибель лидера, одиночная цель на половине HP или ниже);
+## - 0 HP — без сознания, −1 HP и ниже — смерть; все противники выведены — победа,
+##   все герои выведены — поражение.
+
+signal changed
+
+enum Status { IDLE, ACTIVE, ENDED }
+
+const STATUS_IDLE: String = "idle"
+const STATUS_ACTIVE: String = "active"
+const STATUS_ENDED: String = "ended"
+
+const OUTCOME_VICTORY: String = "victory"
+const OUTCOME_DEFEAT: String = "defeat"
+const OUTCOME_STALEMATE: String = "stalemate"
+
+const STUNT_PRONE: String = "prone"
+const STUNT_DISARM: String = "disarm"
+const STUNT_PUSH: String = "push"
+const STUNTS: Array[String] = [STUNT_PRONE, STUNT_DISARM, STUNT_PUSH]
+const STUNT_LABELS: Dictionary = {
+	STUNT_PRONE: "Сбить с ног",
+	STUNT_DISARM: "Обезоружить",
+	STUNT_PUSH: "Толкнуть",
+}
+
+const SPELL_SLEEP: String = "sleep"
+const SPELL_WARD: String = "ward"
+const SPELL_HASTE: String = "haste"
+const SPELLS: Dictionary = {
+	SPELL_SLEEP: {
+		"name": "Сон",
+		"range_cells": 8,
+		"target_team": Combatant.TEAM_ENEMIES,
+		"description": "Одна цель в пределах 40 футов совершает спасбросок против защиты INT заклинателя. При провале засыпает и не действует, пока не получит урон.",
+	},
+	SPELL_WARD: {
+		"name": "Оберег",
+		"range_cells": 8,
+		"target_team": Combatant.TEAM_HEROES,
+		"description": "Одна цель в пределах 40 футов получает +2 к защите брони до конца боя.",
+	},
+	SPELL_HASTE: {
+		"name": "Ускорение",
+		"range_cells": 8,
+		"target_team": Combatant.TEAM_HEROES,
+		"description": "Одна цель в пределах 40 футов получает преимущество на броски атаки и двойную скорость до конца боя.",
+	},
+}
+
+const WARD_BONUS: int = 2
+## Таймер фазы героев (сетевое дополнение): по истечении сервер завершает ход первого незавершённого героя.
+const TURN_TIME_LIMIT: float = 60.0
+const MAX_ROUNDS_PER_ADVANCE: int = 500
+const MAX_LOG_STORED: int = 240
+const MAX_LOG_SNAPSHOT: int = 80
+const MAX_ROLLS_SNAPSHOT: int = 80
+const UNARMED_DAMAGE_SIDES: int = 2
+const UNARMED_WEAPON_NAME: String = "без оружия"
+
+var status: Status = Status.IDLE
+var outcome: String = ""
+var encounter_id: String = ""
+var display_name: String = ""
+var round_number: int = 0
+var initiative_roll: int = 0
+var active_side: String = ""
+var turn_time_left: float = 0.0
+
+var _definition: EncounterData = null
+var _roster: HeroRoster = null
+var _dice: KnaveDice = null
+var _combatants: Dictionary = {}  # String id -> Combatant
+var _order: Array[String] = []
+var _blocked_base: Dictionary = {}  # Vector2i -> true (статичные препятствия арены)
+var _log: Array[Dictionary] = []
+var _log_seq: int = 0
+var _rolls: Array[Dictionary] = []
+var _total_enemies: int = 0
+var _morale_half_triggered: bool = false
+var _leader_death_checked: bool = false
+
+
+# --- Запуск ---
+
+## Начать встречу. hero_positions: peer_id -> Vector3 (мировая позиция героя в исследовании).
+## Возвращает "" при успехе или текст ошибки.
+func start(
+	definition: EncounterData,
+	roster: HeroRoster,
+	dice: KnaveDice,
+	hero_positions: Dictionary = {}
+) -> String:
+	if definition == null:
+		return "Встреча не найдена"
+	if roster == null or dice == null:
+		return "Бой недоступен: нет партии героев"
+	if status == Status.ACTIVE:
+		return "Бой уже идёт"
+	_reset_state()
+	_definition = definition
+	_roster = roster
+	_dice = dice
+	_blocked_base = CombatGrid.make_blocked()
+	encounter_id = definition.id
+	display_name = definition.display_name
+	status = Status.ACTIVE
+
+	var occupied: Dictionary = _blocked_base.duplicate()
+	# Противники.
+	for index: int in range(definition.enemies.size()):
+		var enemy_data: EnemyData = definition.enemies[index]
+		if enemy_data == null:
+			continue
+		var desired: Vector2i = Vector2i(0, -6)
+		if index < definition.enemy_cells.size():
+			desired = definition.enemy_cells[index]
+		var enemy_cell: Vector2i = CombatGrid.nearest_free_cell(desired, occupied)
+		occupied[enemy_cell] = true
+		var enemy: Combatant = _make_enemy(enemy_data, index, enemy_cell)
+		_combatants[enemy.id] = enemy
+		_order.append(enemy.id)
+		_total_enemies += 1
+	# Герои (в порядке ростера = по слотам).
+	for hero: KnaveHero in roster.get_heroes():
+		var desired_cell: Vector2i = HeroSpawnLayout.SPAWN_CELLS[clampi(hero.slot - 1, 0, HeroSpawnLayout.SPAWN_CELLS.size() - 1)]
+		if hero_positions.has(hero.peer_id):
+			var world_position: Variant = hero_positions[hero.peer_id]
+			if world_position is Vector3:
+				desired_cell = GridMetrics.world_to_cell(world_position)
+		var hero_cell: Vector2i = CombatGrid.nearest_free_cell(desired_cell, occupied)
+		occupied[hero_cell] = true
+		var combatant: Combatant = _make_hero(hero, hero_cell)
+		_combatants[combatant.id] = combatant
+		_order.append(combatant.id)
+
+	if _total_enemies == 0:
+		status = Status.IDLE
+		return "Во встрече нет противников"
+
+	# Начальный поворот: каждый смотрит на ближайшего противника.
+	for c_id: String in _order:
+		var c: Combatant = _combatants[c_id] as Combatant
+		var opponent: Combatant = _nearest_opponent(c)
+		if opponent != null:
+			_face_towards(c, opponent.cell)
+
+	# Находки у места встречи: книги заклинаний достаются героям со свободным слотом.
+	for book_id: String in definition.find_spellbooks:
+		_grant_found_spellbook(book_id)
+
+	_log_add("start", "Бой «%s»: героев %d, противников %d." % [display_name, _count_team(Combatant.TEAM_HEROES), _total_enemies], "", "")
+	_advance_to_next_round()
+	return ""
+
+
+func _reset_state() -> void:
+	status = Status.IDLE
+	outcome = ""
+	encounter_id = ""
+	display_name = ""
+	round_number = 0
+	initiative_roll = 0
+	active_side = ""
+	turn_time_left = 0.0
+	_definition = null
+	_combatants.clear()
+	_order.clear()
+	_blocked_base.clear()
+	_log.clear()
+	_log_seq = 0
+	_rolls.clear()
+	_total_enemies = 0
+	_morale_half_triggered = false
+	_leader_death_checked = false
+
+
+func is_active() -> bool:
+	return status == Status.ACTIVE
+
+
+func get_combatant(combatant_id: String) -> Combatant:
+	return _combatants.get(combatant_id) as Combatant
+
+
+func get_hero_combatant(peer_id: int) -> Combatant:
+	return _combatants.get("hero:%d" % peer_id) as Combatant
+
+
+## --- Публичные намерения героев (вызываются только сервером) ---
+
+## Перемещение по 4-связной сетке в пределах movement_left. to == c.cell — встать с земли (1 клетка).
+func request_move(peer_id: int, to: Vector2i) -> String:
+	var check: Dictionary = _validate_hero_turn(peer_id)
+	if not bool(check["ok"]):
+		return str(check["error"])
+	var c: Combatant = check["combatant"] as Combatant
+	if to == c.cell:
+		if not c.prone:
+			return "Герой уже в этой клетке"
+		if c.movement_left < 1:
+			return "Не хватает перемещения, чтобы встать (нужна 1 клетка)"
+		c.movement_left -= 1
+		c.prone = false
+		_log_add("move", "%s встаёт с земли (1 клетка перемещения)." % c.display_name, c.id)
+		changed.emit()
+		return ""
+	if not ArenaLayout.is_in_bounds(to):
+		return "Клетка за пределами арены"
+	if not ArenaLayout.is_walkable(to):
+		return "Клетка занята препятствием"
+	var blocked: Dictionary = _blocked_cells(c.id)
+	if blocked.has(to):
+		return "Клетка занята другим участником"
+	var path: Array[Vector2i] = CombatGrid.shortest_path(c.cell, to, blocked)
+	if path.is_empty():
+		return "Путь к клетке недоступен"
+	var stand_cost: int = 1 if c.prone else 0
+	var cost: int = path.size() + stand_cost
+	if cost > c.movement_left:
+		return "Не хватает перемещения: нужно %d, осталось %d" % [cost, c.movement_left]
+	var stood_up: bool = c.prone
+	var delta: Vector2i = to - c.cell
+	if stood_up:
+		c.prone = false
+	c.movement_left -= cost
+	c.cell = to
+	c.yaw = yaw_from_delta(delta)
+	_log_add(
+		"move",
+		"%s перемещается в клетку (%d, %d)%s." % [c.display_name, to.x, to.y, " и встаёт с земли" if stood_up else ""],
+		c.id
+	)
+	changed.emit()
+	return ""
+
+
+## Действие «второе перемещение»: тратит действие и добавляет скорость к остатку перемещения.
+func request_second_move(peer_id: int) -> String:
+	var check: Dictionary = _validate_hero_turn(peer_id)
+	if not bool(check["ok"]):
+		return str(check["error"])
+	var c: Combatant = check["combatant"] as Combatant
+	if c.action_used:
+		return "Действие уже использовано"
+	c.action_used = true
+	var gain: int = c.effective_speed()
+	c.movement_left += gain
+	_log_add("second_move", "%s берёт второе перемещение (+%d клеток)." % [c.display_name, gain], c.id)
+	changed.emit()
+	return ""
+
+
+func request_attack(peer_id: int, target_id: String) -> String:
+	var check: Dictionary = _validate_hero_turn(peer_id)
+	if not bool(check["ok"]):
+		return str(check["error"])
+	var c: Combatant = check["combatant"] as Combatant
+	if c.action_used:
+		return "Действие уже использовано"
+	var t: Combatant = _combatants.get(target_id) as Combatant
+	if t == null or t.team == c.team:
+		return "Цель не найдена"
+	var target_error: String = _validate_attack_target(c, t)
+	if not target_error.is_empty():
+		return target_error
+	c.action_used = true
+	_face_towards(c, t.cell)
+	_execute_attack(c, t)
+	_check_end_conditions()
+	changed.emit()
+	return ""
+
+
+func request_stunt(peer_id: int, stunt: String, target_id: String) -> String:
+	var check: Dictionary = _validate_hero_turn(peer_id)
+	if not bool(check["ok"]):
+		return str(check["error"])
+	var c: Combatant = check["combatant"] as Combatant
+	if c.action_used:
+		return "Действие уже использовано"
+	if not STUNTS.has(stunt):
+		return "Неизвестный трюк: %s" % stunt
+	var t: Combatant = _combatants.get(target_id) as Combatant
+	if t == null or t.team == c.team:
+		return "Цель не найдена"
+	if not t.alive:
+		return "Цель уже мертва"
+	if not t.conscious:
+		return "Цель без сознания"
+	if t.fled:
+		return "Цель уже сбежала"
+	if CombatGrid.distance(c.cell, t.cell) != 1:
+		return "Для трюка цель должна быть на соседней клетке"
+	var effect_text: String = ""
+	var push_destination: Vector2i = t.cell
+	match stunt:
+		STUNT_PRONE:
+			if t.prone:
+				return "Цель уже сбита с ног"
+			effect_text = "Цель сбита с ног."
+		STUNT_DISARM:
+			if t.disarmed:
+				return "Цель уже обезоружена"
+			if not bool(_weapon_profile(t).get("armed", false)):
+				return "У цели нет оружия"
+			effect_text = "Цель обезоружена."
+		STUNT_PUSH:
+			push_destination = t.cell + (t.cell - c.cell)
+			if not ArenaLayout.is_walkable(push_destination) or _blocked_cells("").has(push_destination):
+				return "Позади цели нет свободной клетки — толчок невозможен"
+			effect_text = "Цель отброшена в клетку (%d, %d)." % [push_destination.x, push_destination.y]
+	var defend_ability: String = KnaveRules.ABILITY_DEX if stunt == STUNT_DISARM else KnaveRules.ABILITY_STR
+	var attacker_bonus: int = c.save_bonus(KnaveRules.ABILITY_STR)
+	var target_defense: int = t.save_defense(defend_ability)
+	var mode: String = _roll_mode(c, t, true)
+	var label: String = "Трюк «%s»: %s → %s" % [str(STUNT_LABELS[stunt]), c.display_name, t.display_name]
+	var roll: Dictionary = _roll_check(
+		attacker_bonus, target_defense, mode, "stunt", c.actor_key(), label, 0,
+		{
+			"attacker": c.id, "target": t.id, "stunt": stunt,
+			"ability": KnaveRules.ABILITY_STR, "defend_ability": defend_ability,
+		}
+	)
+	c.action_used = true
+	_face_towards(c, t.cell)
+	var roll_text: String = format_roll(roll)
+	if not bool(roll["success"]):
+		_log_add(
+			"stunt_fail",
+			"%s: трюк «%s» против %s — %s. Не удался." % [c.display_name, str(STUNT_LABELS[stunt]), t.display_name, roll_text],
+			c.id, t.id, roll
+		)
+		changed.emit()
+		return ""
+	match stunt:
+		STUNT_PRONE:
+			t.prone = true
+		STUNT_DISARM:
+			t.disarmed = true
+		STUNT_PUSH:
+			t.cell = push_destination
+	_log_add(
+		"stunt_success",
+		"%s: трюк «%s» против %s — %s. %s" % [c.display_name, str(STUNT_LABELS[stunt]), t.display_name, roll_text, effect_text],
+		c.id, t.id, roll
+	)
+	changed.emit()
+	return ""
+
+
+## Заклинание из книги: книга должна быть взята в обе руки, тратит действие, 1 раз за встречу.
+func request_cast(peer_id: int, spell_uid: int, target_id: String) -> String:
+	var check: Dictionary = _validate_hero_turn(peer_id)
+	if not bool(check["ok"]):
+		return str(check["error"])
+	var c: Combatant = check["combatant"] as Combatant
+	if c.action_used:
+		return "Действие уже использовано"
+	var hero: KnaveHero = _roster.get_hero(peer_id)
+	if hero == null:
+		return "Герой не найден"
+	var entry: InventoryEntry = hero.inventory.get_entry(spell_uid)
+	if entry == null or entry.item == null or not entry.item.is_spellbook():
+		return "Книга заклинаний не найдена"
+	var spell_id: String = entry.item.spell_id
+	if not SPELLS.has(spell_id):
+		return "Заклинание не поддерживается: %s" % spell_id
+	if not hero.inventory.is_held(spell_uid):
+		return "Книга заклинаний должна быть в обеих руках"
+	if hero.inventory.get_free_hands() > 0:
+		return "Для заклинания нужны обе руки"
+	if c.spell_used_uids.has(spell_uid):
+		return "Это заклинание уже использовано сегодня"
+	var spell: Dictionary = SPELLS[spell_id] as Dictionary
+	var t: Combatant = _combatants.get(target_id) as Combatant
+	if t == null:
+		return "Цель не найдена"
+	if t.team != str(spell["target_team"]):
+		return "Это заклинание нельзя применить к этой цели"
+	if t.fled or not t.alive or not t.conscious:
+		return "Цель вне боя"
+	var range_cells: int = int(spell["range_cells"])
+	if CombatGrid.distance(c.cell, t.cell) > range_cells:
+		return "Цель слишком далеко (дальность %d клеток)" % range_cells
+	var spell_name: String = str(spell["name"])
+	_face_towards(c, t.cell)
+	match spell_id:
+		SPELL_SLEEP:
+			if t.asleep:
+				return "Цель уже спит"
+			var caster_defense: int = c.save_defense(KnaveRules.ABILITY_INT)
+			var label: String = "Заклинание «%s»: %s → %s" % [spell_name, c.display_name, t.display_name]
+			var save_roll: Dictionary = _roll_check(
+				t.save_bonus(KnaveRules.ABILITY_CON), caster_defense, KnaveRules.MODE_NORMAL, "spell_save",
+				t.actor_key(), label, 0,
+				{"caster": c.id, "target": t.id, "spell_id": spell_id, "ability": KnaveRules.ABILITY_CON}
+			)
+			c.action_used = true
+			var save_text: String = format_roll(save_roll)
+			if bool(save_roll["success"]):
+				_log_add(
+					"spell_resist",
+					"%s читает «%s» на %s — спасбросок %s, цель устояла." % [c.display_name, spell_name, t.display_name, save_text],
+					c.id, t.id, save_roll
+				)
+			else:
+				t.asleep = true
+				_log_add(
+					"spell",
+					"%s читает «%s» на %s — спасбросок %s не удался, цель засыпает." % [c.display_name, spell_name, t.display_name, save_text],
+					c.id, t.id, save_roll
+				)
+		SPELL_WARD:
+			if t.ward_bonus > 0:
+				return "Оберег уже действует на эту цель"
+			c.action_used = true
+			t.ward_bonus = WARD_BONUS
+			_log_add(
+				"spell",
+				"%s читает «%s» на %s: +%d к защите брони до конца боя." % [c.display_name, spell_name, t.display_name, WARD_BONUS],
+				c.id, t.id
+			)
+		SPELL_HASTE:
+			if t.hasted:
+				return "Ускорение уже действует на эту цель"
+			c.action_used = true
+			t.hasted = true
+			if t.team == active_side and not t.finished:
+				t.movement_left += t.speed_cells
+			_log_add(
+				"spell",
+				"%s читает «%s» на %s: преимущество на броски атаки и двойная скорость до конца боя." % [c.display_name, spell_name, t.display_name],
+				c.id, t.id
+			)
+		_:
+			return "Заклинание не поддерживается: %s" % spell_id
+	c.spell_used_uids.append(spell_uid)
+	changed.emit()
+	return ""
+
+
+func request_end_turn(peer_id: int) -> String:
+	var check: Dictionary = _validate_hero_turn(peer_id)
+	if not bool(check["ok"]):
+		return str(check["error"])
+	var c: Combatant = check["combatant"] as Combatant
+	c.finished = true
+	c.movement_left = 0
+	c.action_used = true
+	_log_add("turn_end", "%s завершает ход." % c.display_name, c.id)
+	_advance_if_heroes_done()
+	changed.emit()
+	return ""
+
+
+## Разрешить герою менять экипировку (взять/убрать предмет): только в свой ход и пока действие не потрачено.
+func validate_equipment_change(peer_id: int) -> String:
+	var check: Dictionary = _validate_hero_turn(peer_id)
+	if not bool(check["ok"]):
+		return str(check["error"])
+	var c: Combatant = check["combatant"] as Combatant
+	if c.action_used:
+		return "После действия экипировку менять нельзя"
+	return ""
+
+
+## --- Таймер хода ---
+
+func step(delta: float) -> void:
+	if status != Status.ACTIVE or active_side != Combatant.TEAM_HEROES or delta <= 0.0:
+		return
+	turn_time_left = maxf(0.0, turn_time_left - delta)
+	if turn_time_left > 0.0:
+		return
+	var c: Combatant = _first_unfinished_hero()
+	if c == null:
+		return
+	c.finished = true
+	c.action_used = true
+	c.movement_left = 0
+	_log_add("timeout", "Время хода истекло — %s пропускает оставшиеся действия." % c.display_name, c.id)
+	_advance_if_heroes_done()
+	turn_time_left = TURN_TIME_LIMIT if status == Status.ACTIVE and active_side == Combatant.TEAM_HEROES else 0.0
+	changed.emit()
+
+
+## --- Отключение игрока ---
+
+func handle_peer_disconnected(peer_id: int) -> bool:
+	if status != Status.ACTIVE:
+		return false
+	var c: Combatant = get_hero_combatant(peer_id)
+	if c == null or c.fled:
+		return false
+	c.fled = true
+	c.finished = true
+	c.movement_left = 0
+	_log_add("fled", "%s покидает бой (игрок отключился)." % c.display_name, c.id)
+	_check_end_conditions()
+	if status == Status.ACTIVE and active_side == Combatant.TEAM_HEROES:
+		_advance_if_heroes_done()
+	changed.emit()
+	return true
+
+
+## --- Снапшот ---
+
+func status_key() -> String:
+	match status:
+		Status.ACTIVE:
+			return STATUS_ACTIVE
+		Status.ENDED:
+			return STATUS_ENDED
+		_:
+			return STATUS_IDLE
+
+
+func get_snapshot() -> Dictionary:
+	var combatants_out: Dictionary = {}
+	for c_id: String in _order:
+		var c: Combatant = _combatants[c_id] as Combatant
+		combatants_out[c_id] = _combatant_snapshot(c)
+	var blocked_out: Array[Vector2i] = []
+	for cell_variant: Variant in _blocked_base.keys():
+		var cell: Vector2i = cell_variant
+		blocked_out.append(cell)
+	var log_out: Array = []
+	var log_start: int = maxi(0, _log.size() - MAX_LOG_SNAPSHOT)
+	for index: int in range(log_start, _log.size()):
+		log_out.append((_log[index] as Dictionary).duplicate(true))
+	var rolls_out: Array = []
+	var rolls_start: int = maxi(0, _rolls.size() - MAX_ROLLS_SNAPSHOT)
+	for index: int in range(rolls_start, _rolls.size()):
+		rolls_out.append((_rolls[index] as Dictionary).duplicate(true))
+	return {
+		"status": status_key(),
+		"outcome": outcome,
+		"encounter_id": encounter_id,
+		"display_name": display_name,
+		"round": round_number,
+		"initiative_roll": initiative_roll,
+		"active_side": active_side,
+		"turn_time_left": turn_time_left,
+		"turn_time_limit": TURN_TIME_LIMIT,
+		"half_extent": ArenaLayout.HALF_EXTENT,
+		"blocked_cells": blocked_out,
+		"order": _order.duplicate(),
+		"combatants": combatants_out,
+		"log": log_out,
+		"log_total": _log_seq,
+		"rolls": rolls_out,
+	}
+
+
+func _combatant_snapshot(c: Combatant) -> Dictionary:
+	var profile: Dictionary = _weapon_profile(c)
+	var weapon: Dictionary = {
+		"item_id": str(profile.get("item_id", "")),
+		"name": str(profile.get("weapon_name", UNARMED_WEAPON_NAME)),
+		"damage_sides": int(profile.get("damage_sides", UNARMED_DAMAGE_SIDES)),
+		"attack_mode": str(profile.get("attack_mode", "melee")),
+		"range_cells": int(profile.get("range_cells", 1)),
+		"ability": str(profile.get("ability", KnaveRules.ABILITY_STR)),
+		"quality": int(profile.get("quality", 0)),
+		"max_quality": int(profile.get("max_quality", 0)),
+		"armed": bool(profile.get("armed", false)),
+	}
+	var reachable: Array[Vector2i] = []
+	var can_act: bool = (
+		status == Status.ACTIVE
+		and active_side == Combatant.TEAM_HEROES
+		and c.team == Combatant.TEAM_HEROES
+		and c.conscious and c.alive and not c.fled and not c.finished
+	)
+	if can_act:
+		reachable = _reachable_for_snapshot(c)
+	return {
+		"id": c.id,
+		"kind": c.kind,
+		"team": c.team,
+		"peer_id": c.peer_id,
+		"index": c.index,
+		"name": c.display_name,
+		"cell": c.cell,
+		"yaw": c.yaw,
+		"hp": c.hp,
+		"max_hp": c.max_hp,
+		"armor_class": _armor_class(c),
+		"speed_cells": c.effective_speed(),
+		"movement_left": c.movement_left,
+		"action_used": c.action_used,
+		"finished": c.finished,
+		"conscious": c.conscious,
+		"alive": c.alive,
+		"fled": c.fled,
+		"asleep": c.asleep,
+		"prone": c.prone,
+		"disarmed": c.disarmed,
+		"hasted": c.hasted,
+		"ward_bonus": c.ward_bonus,
+		"is_leader": c.is_leader,
+		"morale": c.morale,
+		"hd": c.hd,
+		"weapon": weapon,
+		"spell": _hero_spell_view(c),
+		"reachable": reachable,
+		"can_act": can_act,
+	}
+
+
+func _reachable_for_snapshot(c: Combatant) -> Array[Vector2i]:
+	var result: Array[Vector2i] = []
+	var stand_cost: int = 1 if c.prone else 0
+	var steps: Dictionary = CombatGrid.reachable_cells(c.cell, maxi(0, c.movement_left - stand_cost), _blocked_cells(c.id))
+	for cell_variant: Variant in steps.keys():
+		var cell: Vector2i = cell_variant
+		if cell != c.cell:
+			result.append(cell)
+	if c.prone and c.movement_left >= 1:
+		result.append(c.cell)
+	result.sort_custom(
+		func(left: Vector2i, right: Vector2i) -> bool:
+			if left.y != right.y:
+				return left.y < right.y
+			return left.x < right.x
+	)
+	return result
+
+
+## --- Создание участников ---
+
+func _make_enemy(data: EnemyData, index: int, cell: Vector2i) -> Combatant:
+	var c: Combatant = Combatant.new()
+	c.id = "enemy:%d" % index
+	c.kind = Combatant.KIND_ENEMY
+	c.team = Combatant.TEAM_ENEMIES
+	c.index = index
+	c.display_name = data.display_name
+	c.cell = cell
+	c.hp = data.hp
+	c.max_hp = data.hp
+	c.base_armor_class = data.armor_class
+	c.armor_quality = data.armor_quality
+	c.armor_max_quality = data.armor_quality
+	c.hd = data.hd
+	c.attack_bonus = data.effective_attack_bonus()
+	c.str_bonus = data.hd
+	c.dex_bonus = data.hd
+	c.con_bonus = data.hd
+	c.int_bonus = data.hd
+	c.wis_bonus = data.hd
+	c.speed_cells = data.speed_cells
+	c.morale = data.morale
+	c.is_leader = data.is_leader
+	c.weapon_item_id = data.id
+	c.weapon_name = data.weapon_name
+	c.weapon_damage_sides = data.damage_sides
+	c.weapon_attack_mode = "ranged" if data.attack_mode == "ranged" else "melee"
+	c.weapon_range_cells = data.effective_range_cells()
+	c.weapon_quality = data.weapon_quality
+	c.weapon_max_quality = data.weapon_quality
+	return c
+
+
+func _make_hero(hero: KnaveHero, cell: Vector2i) -> Combatant:
+	var c: Combatant = Combatant.new()
+	c.id = "hero:%d" % hero.peer_id
+	c.kind = Combatant.KIND_HERO
+	c.team = Combatant.TEAM_HEROES
+	c.peer_id = hero.peer_id
+	c.display_name = hero.display_name
+	c.cell = cell
+	c.hp = hero.hp
+	c.max_hp = hero.max_hp
+	c.base_armor_class = hero.get_armor_class()
+	c.hd = hero.level
+	c.str_bonus = hero.get_ability_bonus(KnaveRules.ABILITY_STR)
+	c.dex_bonus = hero.get_ability_bonus(KnaveRules.ABILITY_DEX)
+	c.con_bonus = hero.get_ability_bonus(KnaveRules.ABILITY_CON)
+	c.int_bonus = hero.get_ability_bonus(KnaveRules.ABILITY_INT)
+	c.wis_bonus = hero.get_ability_bonus(KnaveRules.ABILITY_WIS)
+	c.attack_bonus = c.str_bonus
+	c.speed_cells = GridMetrics.BASE_SPEED_CELLS
+	c.alive = hero.hp > -1
+	c.conscious = hero.hp > 0
+	return c
+
+
+func _grant_found_spellbook(book_id: String) -> void:
+	var item: ItemData = ContentDB.get_item(book_id)
+	if item == null or not item.is_spellbook():
+		return
+	# Сначала сознательные герои, затем остальные — в порядке ростера.
+	var heroes: Array[KnaveHero] = _roster.get_heroes()
+	for pass_index: int in range(2):
+		for hero: KnaveHero in heroes:
+			if pass_index == 0 and hero.hp <= 0:
+				continue
+			if hero.inventory.count_item(book_id) > 0:
+				continue
+			var entry: InventoryEntry = hero.inventory.add_item(item)
+			if entry != null:
+				var c: Combatant = get_hero_combatant(hero.peer_id)
+				_log_add(
+					"find",
+					"Партия находит «%s» — книга достаётся %s (1 слот, в рюкзаке; чтобы колдовать, возьмите её в обе руки)." % [item.display_name, hero.display_name],
+					c.id if c != null else ""
+				)
+				return
+	_log_add("find_skip", "Находка «%s» остаётся лежать: нет героя со свободным слотом (или такая книга уже есть)." % item.display_name)
+
+
+## --- Раунд, инициатива, фазы ---
+
+func _advance_to_next_round() -> void:
+	var guard: int = 0
+	while status == Status.ACTIVE and guard < MAX_ROUNDS_PER_ADVANCE:
+		guard += 1
+		_begin_round()
+		if status != Status.ACTIVE:
+			return
+		if not _side_can_act(active_side):
+			_log_add("skip", "Раунд %d: сторона «%s» не может действовать и пропускает ход." % [round_number, _side_label(active_side)])
+			continue
+		if active_side == Combatant.TEAM_ENEMIES:
+			_run_enemy_phase()
+			if status == Status.ACTIVE:
+				continue
+			return
+		turn_time_left = TURN_TIME_LIMIT
+		return
+	if status == Status.ACTIVE:
+		_end_encounter(OUTCOME_STALEMATE)
+
+
+func _begin_round() -> void:
+	round_number += 1
+	var init_roll: Dictionary = _roll_dice(
+		6, 1, "initiative", "encounter", "Инициатива: раунд %d" % round_number, {"round": round_number}
+	)
+	var init_dice: Array = init_roll.get("dice", [])
+	initiative_roll = int(init_dice[0]) if not init_dice.is_empty() else 1
+	active_side = Combatant.TEAM_ENEMIES if initiative_roll <= 3 else Combatant.TEAM_HEROES
+	for c_variant: Variant in _combatants.values():
+		var c: Combatant = c_variant as Combatant
+		if c.is_out():
+			c.finished = true
+			c.movement_left = 0
+			c.action_used = true
+			continue
+		c.finished = false
+		c.action_used = false
+		c.movement_left = c.effective_speed()
+	turn_time_left = TURN_TIME_LIMIT if active_side == Combatant.TEAM_HEROES else 0.0
+	_log_add(
+		"initiative",
+		"Раунд %d. Инициатива d6 [%d] — первыми ходят %s." % [
+			round_number, initiative_roll, _side_label(active_side)
+		],
+		"", "", init_roll
+	)
+
+
+func _side_label(side: String) -> String:
+	if side == Combatant.TEAM_HEROES:
+		return "герои"
+	if side == Combatant.TEAM_ENEMIES:
+		return "противники"
+	return "—"
+
+
+func _side_can_act(side: String) -> bool:
+	for c_variant: Variant in _combatants.values():
+		var c: Combatant = c_variant as Combatant
+		if c.team == side and c.conscious and c.alive and not c.fled and not c.asleep:
+			return true
+	return false
+
+
+func _first_unfinished_hero() -> Combatant:
+	for c_id: String in _order:
+		var c: Combatant = _combatants[c_id] as Combatant
+		if c.is_hero() and c.conscious and c.alive and not c.fled and not c.finished:
+			return c
+	return null
+
+
+func _advance_if_heroes_done() -> void:
+	if status != Status.ACTIVE or active_side != Combatant.TEAM_HEROES:
+		return
+	if _first_unfinished_hero() == null:
+		_advance_to_next_round()
+
+
+func _run_enemy_phase() -> void:
+	for c_id: String in _order.duplicate():
+		if status != Status.ACTIVE:
+			return
+		var c: Combatant = _combatants.get(c_id) as Combatant
+		if c == null or not c.is_enemy() or not c.conscious or not c.alive or c.fled or c.asleep:
+			continue
+		_enemy_take_turn(c)
+
+
+func _enemy_take_turn(c: Combatant) -> void:
+	var target: Combatant = _nearest_hero(c.cell)
+	if target == null:
+		return
+	var profile: Dictionary = _weapon_profile(c)
+	var effective_profile: Dictionary = profile
+	var reach: int = 1
+	if str(profile["attack_mode"]) == "ranged":
+		if _is_engaged(c):
+			# Стрелок в ближнем бою не может стрелять — дерётся без оружия.
+			effective_profile = _unarmed_profile()
+			reach = 1
+		else:
+			reach = int(profile["range_cells"])
+	if CombatGrid.distance(c.cell, target.cell) > reach:
+		_move_enemy_towards(c, target, reach)
+	if status != Status.ACTIVE:
+		return
+	if CombatGrid.distance(c.cell, target.cell) <= reach and not c.action_used:
+		c.action_used = true
+		_face_towards(c, target.cell)
+		_execute_attack(c, target, effective_profile)
+		_check_end_conditions()
+
+
+## ИИ-перемещение: идёт по кратчайшему пути к ближайшей клетке, откуда цель в радиусе reach.
+func _move_enemy_towards(c: Combatant, target: Combatant, reach: int) -> void:
+	if c.movement_left <= 0:
+		return
+	var blocked: Dictionary = _blocked_cells(c.id)
+	var candidates: Array[Vector2i] = CombatGrid.cells_within_reach(target.cell, reach, blocked)
+	var best_path: Array[Vector2i] = []
+	for cell: Vector2i in candidates:
+		var path: Array[Vector2i] = CombatGrid.shortest_path(c.cell, cell, blocked)
+		if path.is_empty():
+			continue
+		if best_path.is_empty() or path.size() < best_path.size():
+			best_path = path
+	if best_path.is_empty():
+		return
+	var steps: int = mini(c.movement_left, best_path.size())
+	if steps <= 0:
+		return
+	var old_cell: Vector2i = c.cell
+	var destination: Vector2i = best_path[steps - 1]
+	c.cell = destination
+	c.movement_left -= steps
+	c.yaw = yaw_from_delta(destination - old_cell)
+	_log_add("move", "%s перемещается в клетку (%d, %d)." % [c.display_name, destination.x, destination.y], c.id)
+
+
+func _nearest_hero(from_cell: Vector2i) -> Combatant:
+	var best: Combatant = null
+	var best_distance: int = 1 << 30
+	for c_id: String in _order:
+		var c: Combatant = _combatants[c_id] as Combatant
+		if not c.is_hero() or not c.conscious or not c.alive or c.fled:
+			continue
+		var dist: int = CombatGrid.distance(from_cell, c.cell)
+		if dist < best_distance:
+			best_distance = dist
+			best = c
+	return best
+
+
+func _nearest_opponent(c: Combatant) -> Combatant:
+	var best: Combatant = null
+	var best_distance: int = 1 << 30
+	for c_id: String in _order:
+		var other: Combatant = _combatants[c_id] as Combatant
+		if other.team == c.team or not other.conscious or not other.alive or other.fled:
+			continue
+		var dist: int = CombatGrid.distance(c.cell, other.cell)
+		if dist < best_distance:
+			best_distance = dist
+			best = other
+	return best
+
+
+# --- Валидация ---
+
+func _validate_hero_turn(peer_id: int) -> Dictionary:
+	if status != Status.ACTIVE:
+		return {"ok": false, "error": "Сейчас нет активного боя", "combatant": null}
+	var c: Combatant = get_hero_combatant(peer_id)
+	if c == null:
+		return {"ok": false, "error": "Ваш герой не участвует в бою", "combatant": null}
+	if active_side != Combatant.TEAM_HEROES:
+		return {"ok": false, "error": "Сейчас ходят противники", "combatant": c}
+	if not c.alive:
+		return {"ok": false, "error": "Герой погиб", "combatant": c}
+	if not c.conscious:
+		return {"ok": false, "error": "Герой без сознания и не может действовать", "combatant": c}
+	if c.fled:
+		return {"ok": false, "error": "Герой вне боя", "combatant": c}
+	if c.finished:
+		return {"ok": false, "error": "Ход уже завершён", "combatant": c}
+	return {"ok": true, "error": "", "combatant": c}
+
+
+func _validate_attack_target(c: Combatant, t: Combatant) -> String:
+	if not t.alive:
+		return "Цель уже мертва"
+	if not t.conscious:
+		return "Цель без сознания"
+	if t.fled:
+		return "Цель уже сбежала"
+	var profile: Dictionary = _weapon_profile(c)
+	var attack_mode: String = str(profile["attack_mode"])
+	var reach: int = int(profile["range_cells"])
+	var dist: int = CombatGrid.distance(c.cell, t.cell)
+	if attack_mode == "ranged":
+		if _is_engaged(c):
+			return "Стрелок вовлечён в ближний бой и не может стрелять"
+		if dist > reach:
+			return "Цель слишком далеко (дальность %d клеток, до цели %d)" % [reach, dist]
+	elif dist != 1:
+		return "Цель не в пределах досягаемости (нужна соседняя клетка, до цели %d)" % dist
+	return ""
+
+
+## Вовлечён ли участник в ближний бой: рядом (Манхэттен 1) есть сознательный противник.
+func _is_engaged(c: Combatant) -> bool:
+	for other_variant: Variant in _combatants.values():
+		var other: Combatant = other_variant as Combatant
+		if other.team == c.team or other.fled or not other.alive or not other.conscious:
+			continue
+		if CombatGrid.distance(c.cell, other.cell) == 1:
+			return true
+	return false
+
+
+func _blocked_cells(exclude_id: String) -> Dictionary:
+	var blocked: Dictionary = _blocked_base.duplicate()
+	for other_variant: Variant in _combatants.values():
+		var other: Combatant = other_variant as Combatant
+		if other.id == exclude_id or other.fled:
+			continue
+		blocked[other.cell] = true
+	return blocked
+
+
+# --- Профили оружия, защита брони, заклинания ---
+
+func _weapon_profile(c: Combatant) -> Dictionary:
+	if c.is_hero():
+		var hero: KnaveHero = _roster.get_hero(c.peer_id)
+		if hero != null:
+			for entry: InventoryEntry in hero.inventory.get_held_entries():
+				if entry.item != null and entry.item.is_weapon():
+					var ranged: bool = entry.item.attack_mode == "ranged"
+					return {
+						"ok": true, "error": "", "armed": true,
+						"ability": KnaveRules.ABILITY_WIS if ranged else KnaveRules.ABILITY_STR,
+						"attack_mode": "ranged" if ranged else "melee",
+						"range_cells": entry.item.attack_range_cells(),
+						"damage_sides": maxi(1, entry.item.damage_sides),
+						"weapon_uid": entry.uid,
+						"item_id": entry.item.id,
+						"weapon_name": entry.item.display_name,
+						"quality": entry.quality,
+						"max_quality": entry.item.max_quality,
+					}
+		return _unarmed_profile()
+	if c.disarmed or c.weapon_damage_sides <= 0 or (c.weapon_max_quality > 0 and c.weapon_quality <= 0):
+		return _unarmed_profile()
+	var enemy_ranged: bool = c.weapon_attack_mode == "ranged"
+	return {
+		"ok": true, "error": "", "armed": true,
+		"ability": KnaveRules.ABILITY_STR,
+		"attack_mode": "ranged" if enemy_ranged else "melee",
+		"range_cells": maxi(1, c.weapon_range_cells) if enemy_ranged else 1,
+		"damage_sides": maxi(1, c.weapon_damage_sides),
+		"weapon_uid": 0,
+		"item_id": c.weapon_item_id,
+		"weapon_name": c.weapon_name,
+		"quality": c.weapon_quality,
+		"max_quality": c.weapon_max_quality,
+	}
+
+
+static func _unarmed_profile() -> Dictionary:
+	return {
+		"ok": true, "error": "", "armed": false,
+		"ability": KnaveRules.ABILITY_STR,
+		"attack_mode": "melee",
+		"range_cells": 1,
+		"damage_sides": UNARMED_DAMAGE_SIDES,
+		"weapon_uid": 0,
+		"item_id": "",
+		"weapon_name": UNARMED_WEAPON_NAME,
+		"quality": 0,
+		"max_quality": 0,
+	}
+
+
+func _armor_class(c: Combatant) -> int:
+	if c.is_hero():
+		var hero: KnaveHero = _roster.get_hero(c.peer_id)
+		if hero != null:
+			return hero.get_armor_class() + c.ward_bonus
+	return c.base_armor_class + c.ward_bonus
+
+
+func _hero_spell_view(c: Combatant) -> Dictionary:
+	if not c.is_hero():
+		return {}
+	var hero: KnaveHero = _roster.get_hero(c.peer_id)
+	if hero == null:
+		return {}
+	var first_entry: InventoryEntry = null
+	var held_entry: InventoryEntry = null
+	for entry: InventoryEntry in hero.inventory.get_entries():
+		if entry.item == null or not entry.item.is_spellbook():
+			continue
+		if first_entry == null:
+			first_entry = entry
+		if hero.inventory.is_held(entry.uid):
+			held_entry = entry
+			break
+	var chosen: InventoryEntry = held_entry if held_entry != null else first_entry
+	if chosen == null or chosen.item == null:
+		return {}
+	var spell_id: String = chosen.item.spell_id
+	var spell_data: Dictionary = SPELLS.get(spell_id, {}) as Dictionary
+	var in_hands: bool = held_entry != null and hero.inventory.get_free_hands() == 0
+	return {
+		"uid": chosen.uid,
+		"spell_id": spell_id,
+		"name": str(spell_data.get("name", spell_id)),
+		"used": c.spell_used_uids.has(chosen.uid),
+		"in_hands": in_hands,
+	}
+
+
+# --- Боевые резолверы ---
+
+func _roll_mode(attacker: Combatant, target: Combatant, melee: bool) -> String:
+	var advantage: bool = (melee and target.prone) or target.asleep or target.disarmed or attacker.hasted
+	var disadvantage: bool = attacker.prone
+	if advantage and not disadvantage:
+		return KnaveRules.MODE_ADVANTAGE
+	if disadvantage and not advantage:
+		return KnaveRules.MODE_DISADVANTAGE
+	return KnaveRules.MODE_NORMAL
+
+
+## Атака по правилам Knave. profile_override используется ИИ для стрелка, застигнутого в ближнем бою.
+func _execute_attack(c: Combatant, t: Combatant, profile_override: Dictionary = {}) -> Dictionary:
+	var profile: Dictionary = profile_override if not profile_override.is_empty() else _weapon_profile(c)
+	var ability: String = str(profile["ability"])
+	var attack_mode: String = str(profile["attack_mode"])
+	var bonus: int = c.effective_attack_bonus() if c.is_enemy() else c.save_bonus(ability)
+	var target_ac: int = _armor_class(t)
+	var mode: String = _roll_mode(c, t, attack_mode == "melee")
+	var label: String = "Атака: %s → %s (%s)" % [c.display_name, t.display_name, str(profile["weapon_name"])]
+	var roll: Dictionary = _roll_check(
+		bonus, target_ac, mode, "attack", c.actor_key(), label, 0,
+		{
+			"attacker": c.id, "target": t.id, "ability": ability, "attack_mode": attack_mode,
+			"weapon_item_id": str(profile["item_id"]), "target_armor_class": target_ac,
+		}
+	)
+	var roll_text: String = format_roll(roll)
+	var result: Dictionary = {"hit": false, "critical": false, "fumble": false, "damage": 0, "roll": roll, "target_defeated": false}
+	if bool(roll["is_natural_1"]):
+		result["fumble"] = true
+		var fumble_text: String = _degrade_attacker_weapon(c)
+		var miss_text: String = "%s: %s — промах!" % [c.display_name, roll_text]
+		if not fumble_text.is_empty():
+			miss_text += " " + fumble_text
+		_log_add("attack_miss", miss_text, c.id, t.id, roll)
+		return result
+	if not bool(roll["success"]):
+		_log_add("attack_miss", "%s: %s — промах." % [c.display_name, roll_text], c.id, t.id, roll)
+		return result
+	result["hit"] = true
+	var critical: bool = bool(roll["is_natural_20"])
+	result["critical"] = critical
+	var dice_count: int = 2 if critical else 1
+	var damage_sides: int = int(profile["damage_sides"])
+	var damage_roll: Dictionary = _roll_dice(
+		damage_sides, dice_count, "damage", c.actor_key(),
+		"Урон: %s → %s" % [c.display_name, t.display_name],
+		{"attacker": c.id, "target": t.id, "critical": critical, "damage_sides": damage_sides}
+	)
+	var damage: int = 0
+	for die_variant: Variant in damage_roll.get("dice", []):
+		damage += int(die_variant)
+	result["damage"] = damage
+	var text: String = "%s: %s — попадание%s, урон %d (%s)." % [
+		c.display_name, roll_text, " (крит!)" if critical else "", damage, _format_dice(damage_roll)
+	]
+	if critical:
+		var armor_text: String = _degrade_target_armor(t)
+		if not armor_text.is_empty():
+			text += " " + armor_text
+	_log_add("attack_crit" if critical else "attack_hit", text, c.id, t.id, roll, damage_roll)
+	_apply_damage(t, damage, c)
+	result["target_defeated"] = not t.alive or not t.conscious
+	return result
+
+
+func _apply_damage(t: Combatant, amount: int, source: Combatant = null) -> void:
+	if amount <= 0:
+		return
+	var source_id: String = source.id if source != null else ""
+	t.hp -= amount
+	if t.is_hero():
+		var hero: KnaveHero = _roster.get_hero(t.peer_id)
+		if hero != null:
+			hero.hp = t.hp
+	var woke: bool = false
+	if t.asleep and t.hp > 0:
+		t.asleep = false
+		woke = true
+	if t.hp <= -1:
+		if t.alive or t.conscious:
+			t.alive = false
+			t.conscious = false
+			t.asleep = false
+			_log_add("death", "%s погибает (HP %d)." % [t.display_name, t.hp], t.id, source_id)
+	elif t.hp == 0:
+		if t.conscious:
+			t.conscious = false
+			t.asleep = false
+			_log_add("unconscious", "%s теряет сознание (0 HP)." % t.display_name, t.id, source_id)
+	elif woke:
+		_log_add("wake", "%s просыпается от урона." % t.display_name, t.id, source_id)
+	if status == Status.ACTIVE and t.is_enemy():
+		_handle_morale_triggers(t)
+	_check_end_conditions()
+
+
+func _degrade_attacker_weapon(c: Combatant) -> String:
+	if c.is_enemy():
+		if c.weapon_max_quality > 0 and c.weapon_quality > 0:
+			c.weapon_quality -= 1
+			if c.weapon_quality <= 0:
+				return "Оружие (%s) сломано." % c.weapon_name
+			return "Оружие (%s) теряет качество (%d/%d)." % [c.weapon_name, c.weapon_quality, c.weapon_max_quality]
+		return ""
+	var hero: KnaveHero = _roster.get_hero(c.peer_id)
+	if hero == null:
+		return ""
+	var profile: Dictionary = _weapon_profile(c)
+	var uid: int = int(profile["weapon_uid"])
+	if uid <= 0:
+		return ""
+	var weapon_name: String = str(profile["weapon_name"])
+	var res: Dictionary = hero.inventory.damage_quality(uid, 1)
+	if not bool(res.get("ok", false)):
+		return ""
+	if bool(res.get("destroyed", false)):
+		return "Оружие (%s) уничтожено (качество 0)." % weapon_name
+	return "Оружие (%s) теряет качество (%d)." % [weapon_name, int(res.get("quality", 0))]
+
+
+func _degrade_target_armor(t: Combatant) -> String:
+	if t.is_hero():
+		var hero: KnaveHero = _roster.get_hero(t.peer_id)
+		if hero == null:
+			return ""
+		var armor: InventoryEntry = hero.inventory.get_worn_armor()
+		if armor == null or armor.item == null:
+			return ""
+		var armor_name: String = armor.item.display_name
+		var armor_max: int = armor.item.max_quality
+		var res: Dictionary = hero.inventory.damage_quality(armor.uid, 1)
+		if not bool(res.get("ok", false)):
+			return ""
+		if bool(res.get("destroyed", false)):
+			return "Броня (%s) уничтожена (качество 0)." % armor_name
+		return "Броня (%s) теряет качество (%d/%d)." % [armor_name, int(res.get("quality", 0)), armor_max]
+	if t.armor_max_quality > 0 and t.armor_quality > 0:
+		t.armor_quality -= 1
+		if t.armor_quality <= 0:
+			t.base_armor_class = KnaveRules.BASE_ARMOR_DEFENSE
+			return "Броня противника уничтожена (качество 0), защита брони падает до %d." % KnaveRules.BASE_ARMOR_DEFENSE
+		return "Броня противника теряет качество (%d/%d)." % [t.armor_quality, t.armor_max_quality]
+	return ""
+
+
+# --- Мораль и исход ---
+
+func _handle_morale_triggers(t: Combatant) -> void:
+	# 1. Погиб лидер.
+	if t.is_leader and not t.alive and not _leader_death_checked:
+		_leader_death_checked = true
+		_roll_morale_for_group("лидер погиб")
+	# 2. Побеждена половина отряда (или больше).
+	if not _morale_half_triggered and _total_enemies > 0:
+		var out_count: int = 0
+		for c_variant: Variant in _combatants.values():
+			var c: Combatant = c_variant as Combatant
+			if c.is_enemy() and c.is_out():
+				out_count += 1
+		if out_count * 2 >= _total_enemies:
+			_morale_half_triggered = true
+			_roll_morale_for_group("половина отряда побеждена")
+	# 3. Одиночная цель на половине HP или ниже.
+	if (
+		t.conscious and t.alive and not t.fled and not t.morale_half_checked
+		and t.max_hp > 0 and t.hp * 2 <= t.max_hp
+	):
+		t.morale_half_checked = true
+		_roll_morale_for_combatant(t, "тяжело ранен")
+
+
+func _roll_morale_for_group(reason: String) -> void:
+	for c_id: String in _order.duplicate():
+		var c: Combatant = _combatants[c_id] as Combatant
+		if c.is_enemy() and c.conscious and c.alive and not c.fled and not c.asleep:
+			_roll_morale_for_combatant(c, reason)
+		if status != Status.ACTIVE:
+			return
+
+
+## Проверка морали: 2d6 строго выше рейтинга — противник бежит. Возвращает запись броска или {}.
+func _roll_morale_for_combatant(c: Combatant, reason: String) -> Dictionary:
+	if not c.is_enemy() or c.fled or not c.conscious or not c.alive or c.asleep:
+		return {}
+	var roll: Dictionary = _roll_dice(
+		6, 2, "morale", c.id, "Мораль: %s (%s)" % [c.display_name, reason],
+		{"enemy": c.id, "reason": reason, "morale_rating": c.morale}
+	)
+	var total: int = 0
+	for die_variant: Variant in roll.get("dice", []):
+		total += int(die_variant)
+	var flees: bool = total > c.morale
+	var text: String = "Мораль %s (%s): %s = %d %s %d — %s" % [
+		c.display_name, reason, _format_dice(roll), total, ">" if flees else "≤", c.morale,
+		"бежит!" if flees else "держится."
+	]
+	if flees:
+		c.fled = true
+		c.finished = true
+		c.movement_left = 0
+	_log_add("morale", text, c.id, "", roll)
+	_check_end_conditions()
+	return roll
+
+
+func _check_end_conditions() -> void:
+	if status != Status.ACTIVE:
+		return
+	var heroes_standing: bool = false
+	var enemies_standing: bool = false
+	for c_variant: Variant in _combatants.values():
+		var c: Combatant = c_variant as Combatant
+		if c.conscious and c.alive and not c.fled:
+			if c.team == Combatant.TEAM_HEROES:
+				heroes_standing = true
+			else:
+				enemies_standing = true
+	if not enemies_standing:
+		_end_encounter(OUTCOME_VICTORY)
+	elif not heroes_standing:
+		_end_encounter(OUTCOME_DEFEAT)
+
+
+func _end_encounter(outcome_value: String) -> void:
+	status = Status.ENDED
+	outcome = outcome_value
+	active_side = ""
+	turn_time_left = 0.0
+	for c_variant: Variant in _combatants.values():
+		var c: Combatant = c_variant as Combatant
+		c.finished = true
+		c.movement_left = 0
+	var text: String = "Бой окончен."
+	if outcome_value == OUTCOME_VICTORY:
+		text = "Победа героев!"
+	elif outcome_value == OUTCOME_DEFEAT:
+		text = "Поражение героев."
+	elif outcome_value == OUTCOME_STALEMATE:
+		text = "Бой окончен без победителя."
+	_log_add("outcome", text)
+
+
+func _count_team(team: String) -> int:
+	var count: int = 0
+	for c_variant: Variant in _combatants.values():
+		var c: Combatant = c_variant as Combatant
+		if c.team == team:
+			count += 1
+	return count
+
+
+# --- Броски, журнал, форматирование ---
+
+func _roll_check(
+	bonus: int, target: int, mode: String, kind: String, actor: String, label: String,
+	modifier: int = 0, extra: Dictionary = {}
+) -> Dictionary:
+	var roll: Dictionary = _dice.roll_check(bonus, target, mode, kind, actor, label, modifier, extra)
+	_rolls.append(roll.duplicate(true))
+	return roll
+
+
+func _roll_dice(sides: int, count: int, kind: String, actor: String, label: String, extra: Dictionary = {}) -> Dictionary:
+	_dice.roll_dice(sides, count, kind, actor, label, extra)
+	var entry: Dictionary = _dice.get_last_roll()
+	_rolls.append(entry.duplicate(true))
+	return entry
+
+
+func _log_add(
+	kind: String, text: String, actor_id: String = "", target_id: String = "",
+	roll: Dictionary = {}, second_roll: Dictionary = {}
+) -> void:
+	_log_seq += 1
+	var roll_ids: Array[int] = []
+	if not roll.is_empty():
+		roll_ids.append(int(roll.get("roll_id", 0)))
+	if not second_roll.is_empty():
+		roll_ids.append(int(second_roll.get("roll_id", 0)))
+	_log.append({
+		"seq": _log_seq,
+		"round": round_number,
+		"kind": kind,
+		"text": text,
+		"actor": actor_id,
+		"target": target_id,
+		"roll_ids": roll_ids,
+	})
+	while _log.size() > MAX_LOG_STORED:
+		_log.pop_front()
+
+
+## Человекочитаемая запись броска d20 (с целью) или обычных костей.
+static func format_roll(roll: Dictionary) -> String:
+	if roll.is_empty():
+		return ""
+	if bool(roll.get("has_target", false)):
+		var dice_parts: Array[String] = []
+		for die_variant: Variant in roll.get("dice", []):
+			dice_parts.append(str(int(die_variant)))
+		var mode: String = str(roll.get("mode", KnaveRules.MODE_NORMAL))
+		var mode_text: String = ""
+		if mode == KnaveRules.MODE_ADVANTAGE:
+			mode_text = " с преимуществом"
+		elif mode == KnaveRules.MODE_DISADVANTAGE:
+			mode_text = " с помехой"
+		var text: String = "d20 [%s]%s %s" % ["+".join(dice_parts), mode_text, signed(int(roll.get("bonus", 0)))]
+		var modifier: int = int(roll.get("modifier", 0))
+		if modifier != 0:
+			text += " %s" % signed(modifier)
+		var success: bool = bool(roll.get("success", false))
+		text += " = %d %s %d (%s)" % [
+			int(roll.get("total", 0)), ">" if success else "≤", int(roll.get("target", 0)),
+			"успех" if success else "провал"
+		]
+		return text
+	return _format_dice(roll)
+
+
+static func _format_dice(roll: Dictionary) -> String:
+	var sides: int = int(roll.get("sides", 0))
+	var dice: Array = roll.get("dice", [])
+	var total: int = 0
+	for die_variant: Variant in dice:
+		total += int(die_variant)
+	return "%dd%d [%s] = %d" % [dice.size(), sides, _dice_csv(dice), total]
+
+
+static func _dice_csv(dice: Variant) -> String:
+	if not (dice is Array):
+		return ""
+	var parts: Array[String] = []
+	for die_variant: Variant in (dice as Array):
+		parts.append(str(int(die_variant)))
+	return ", ".join(parts)
+
+
+static func signed(value: int) -> String:
+	if value >= 0:
+		return "+%d" % value
+	return str(value)
+
+
+## Дистанция на сетке (манхэттен, 4-связность) — краткий доступ для тестов и UI.
+static func distance(a: Vector2i, b: Vector2i) -> int:
+	return CombatGrid.distance(a, b)
+
+
+static func yaw_from_delta(delta: Vector2i) -> float:
+	if delta == Vector2i.ZERO:
+		return 0.0
+	return atan2(-float(delta.x), -float(delta.y))
+
+
+func _face_towards(c: Combatant, target_cell: Vector2i) -> void:
+	c.yaw = yaw_from_delta(target_cell - c.cell)

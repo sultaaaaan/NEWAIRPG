@@ -1,0 +1,20 @@
+[gd_resource type="Resource" script_class="ItemData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/actors/item_data.gd" id="1_item"]
+
+[resource]
+script = ExtResource("1_item")
+id = "whistle"
+display_name = "Свисток"
+description = "Whistle. 1 слот."
+kind = 4
+slots = 1
+hands = 0
+max_quality = 0
+price_copper = 5
+armor_defense = 0
+armor_bonus = 0
+damage_sides = 0
+attack_mode = "melee"
+range_cells = 0
+spell_id = ""

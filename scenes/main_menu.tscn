@@ -1,0 +1,297 @@
+[gd_scene load_steps=4 format=3]
+
+[ext_resource type="Script" path="res://src/ui/main_menu/main_menu.gd" id="1_menu"]
+
+[sub_resource type="StyleBoxFlat" id="StyleBox_outer"]
+content_margin_left = 26.0
+content_margin_top = 22.0
+content_margin_right = 26.0
+content_margin_bottom = 22.0
+bg_color = Color(0.098, 0.117, 0.156, 1)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.26, 0.32, 0.42, 1)
+corner_radius_top_left = 12
+corner_radius_top_right = 12
+corner_radius_bottom_right = 12
+corner_radius_bottom_left = 12
+
+[sub_resource type="StyleBoxFlat" id="StyleBox_inner"]
+content_margin_left = 18.0
+content_margin_top = 16.0
+content_margin_right = 18.0
+content_margin_bottom = 18.0
+bg_color = Color(0.072, 0.087, 0.118, 1)
+border_width_left = 1
+border_width_top = 1
+border_width_right = 1
+border_width_bottom = 1
+border_color = Color(0.2, 0.25, 0.33, 1)
+corner_radius_top_left = 9
+corner_radius_top_right = 9
+corner_radius_bottom_right = 9
+corner_radius_bottom_left = 9
+
+[node name="MainMenu" type="Control"]
+layout_mode = 3
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+script = ExtResource("1_menu")
+lobby_scene_path = "res://scenes/lobby.tscn"
+
+[node name="Background" type="ColorRect" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+color = Color(0.054902, 0.0666667, 0.0862745, 1)
+
+[node name="Center" type="CenterContainer" parent="."]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+
+[node name="Content" type="VBoxContainer" parent="Center"]
+custom_minimum_size = Vector2(1040, 0)
+layout_mode = 2
+theme_override_constants/separation = 10
+
+[node name="Title" type="Label" parent="Center/Content"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.921569, 0.85098, 0.682353, 1)
+theme_override_font_sizes/font_size = 58
+text = "NEWAIRPG"
+horizontal_alignment = 1
+
+[node name="Subtitle" type="Label" parent="Center/Content"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.619608, 0.67451, 0.760784, 1)
+theme_override_font_sizes/font_size = 18
+text = "Кооперативная RPG на 4 героев и Мастера · 3D · A-Life · Knave"
+horizontal_alignment = 1
+
+[node name="Spacer" type="Control" parent="Center/Content"]
+custom_minimum_size = Vector2(0, 4)
+layout_mode = 2
+
+[node name="Panel" type="PanelContainer" parent="Center/Content"]
+layout_mode = 2
+theme_override_styles/panel = SubResource("StyleBox_outer")
+
+[node name="Body" type="VBoxContainer" parent="Center/Content/Panel"]
+layout_mode = 2
+theme_override_constants/separation = 14
+
+[node name="NameRow" type="HBoxContainer" parent="Center/Content/Panel/Body"]
+layout_mode = 2
+theme_override_constants/separation = 12
+
+[node name="NameTitle" type="Label" parent="Center/Content/Panel/Body/NameRow"]
+custom_minimum_size = Vector2(150, 0)
+layout_mode = 2
+theme_override_colors/font_color = Color(0.8, 0.84, 0.9, 1)
+theme_override_font_sizes/font_size = 17
+text = "Имя персонажа"
+
+[node name="NameEdit" type="LineEdit" parent="Center/Content/Panel/Body/NameRow"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+theme_override_font_sizes/font_size = 18
+placeholder_text = "Странник"
+max_length = 24
+
+[node name="Columns" type="HBoxContainer" parent="Center/Content/Panel/Body"]
+layout_mode = 2
+size_flags_vertical = 3
+theme_override_constants/separation = 16
+
+[node name="HostPanel" type="PanelContainer" parent="Center/Content/Panel/Body/Columns"]
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 3
+theme_override_styles/panel = SubResource("StyleBox_inner")
+
+[node name="HostBox" type="VBoxContainer" parent="Center/Content/Panel/Body/Columns/HostPanel"]
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="HostTitle" type="Label" parent="Center/Content/Panel/Body/Columns/HostPanel/HostBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.921569, 0.85098, 0.682353, 1)
+theme_override_font_sizes/font_size = 24
+text = "Создать игру"
+
+[node name="HostHint" type="Label" parent="Center/Content/Panel/Body/Columns/HostPanel/HostBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.62, 0.67, 0.75, 1)
+theme_override_font_sizes/font_size = 14
+text = "Вы становитесь хостом (listen-сервер). Остальные подключаются по вашему IP и порту."
+autowrap_mode = 3
+
+[node name="HostRoleLabel" type="Label" parent="Center/Content/Panel/Body/Columns/HostPanel/HostBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.8, 0.84, 0.9, 1)
+theme_override_font_sizes/font_size = 15
+text = "Ваша роль в лобби"
+
+[node name="HostRoleOption" type="OptionButton" parent="Center/Content/Panel/Body/Columns/HostPanel/HostBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 16
+
+[node name="HostPortLabel" type="Label" parent="Center/Content/Panel/Body/Columns/HostPanel/HostBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.8, 0.84, 0.9, 1)
+theme_override_font_sizes/font_size = 15
+text = "Порт"
+
+[node name="HostPortSpin" type="SpinBox" parent="Center/Content/Panel/Body/Columns/HostPanel/HostBox"]
+unique_name_in_owner = true
+layout_mode = 2
+min_value = 1.0
+max_value = 65535.0
+value = 24565.0
+rounded = true
+allow_greater = false
+allow_lesser = false
+
+[node name="HostSpacer" type="Control" parent="Center/Content/Panel/Body/Columns/HostPanel/HostBox"]
+layout_mode = 2
+size_flags_vertical = 3
+
+[node name="HostButton" type="Button" parent="Center/Content/Panel/Body/Columns/HostPanel/HostBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 44)
+layout_mode = 2
+theme_override_font_sizes/font_size = 18
+text = "Создать игру"
+
+[node name="JoinPanel" type="PanelContainer" parent="Center/Content/Panel/Body/Columns"]
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 3
+theme_override_styles/panel = SubResource("StyleBox_inner")
+
+[node name="JoinBox" type="VBoxContainer" parent="Center/Content/Panel/Body/Columns/JoinPanel"]
+layout_mode = 2
+theme_override_constants/separation = 8
+
+[node name="JoinTitle" type="Label" parent="Center/Content/Panel/Body/Columns/JoinPanel/JoinBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.921569, 0.85098, 0.682353, 1)
+theme_override_font_sizes/font_size = 24
+text = "Подключиться"
+
+[node name="JoinHint" type="Label" parent="Center/Content/Panel/Body/Columns/JoinPanel/JoinBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.62, 0.67, 0.75, 1)
+theme_override_font_sizes/font_size = 14
+text = "Введите адрес хоста. Роль можно будет сменить в лобби, если место свободно."
+autowrap_mode = 3
+
+[node name="AddressLabel" type="Label" parent="Center/Content/Panel/Body/Columns/JoinPanel/JoinBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.8, 0.84, 0.9, 1)
+theme_override_font_sizes/font_size = 15
+text = "Адрес хоста"
+
+[node name="AddressEdit" type="LineEdit" parent="Center/Content/Panel/Body/Columns/JoinPanel/JoinBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 16
+text = "127.0.0.1"
+placeholder_text = "127.0.0.1"
+
+[node name="JoinPortRow" type="HBoxContainer" parent="Center/Content/Panel/Body/Columns/JoinPanel/JoinBox"]
+layout_mode = 2
+theme_override_constants/separation = 10
+
+[node name="JoinPortLabel" type="Label" parent="Center/Content/Panel/Body/Columns/JoinPanel/JoinBox/JoinPortRow"]
+custom_minimum_size = Vector2(110, 0)
+layout_mode = 2
+theme_override_colors/font_color = Color(0.8, 0.84, 0.9, 1)
+theme_override_font_sizes/font_size = 15
+text = "Порт"
+
+[node name="JoinPortSpin" type="SpinBox" parent="Center/Content/Panel/Body/Columns/JoinPanel/JoinBox/JoinPortRow"]
+unique_name_in_owner = true
+layout_mode = 2
+size_flags_horizontal = 3
+min_value = 1.0
+max_value = 65535.0
+value = 24565.0
+rounded = true
+allow_greater = false
+allow_lesser = false
+
+[node name="JoinRoleLabel" type="Label" parent="Center/Content/Panel/Body/Columns/JoinPanel/JoinBox"]
+layout_mode = 2
+theme_override_colors/font_color = Color(0.8, 0.84, 0.9, 1)
+theme_override_font_sizes/font_size = 15
+text = "Желаемая роль"
+
+[node name="JoinRoleOption" type="OptionButton" parent="Center/Content/Panel/Body/Columns/JoinPanel/JoinBox"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_font_sizes/font_size = 16
+
+[node name="JoinSpacer" type="Control" parent="Center/Content/Panel/Body/Columns/JoinPanel/JoinBox"]
+layout_mode = 2
+size_flags_vertical = 3
+
+[node name="JoinButton" type="Button" parent="Center/Content/Panel/Body/Columns/JoinPanel/JoinBox"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 44)
+layout_mode = 2
+theme_override_font_sizes/font_size = 18
+text = "Подключиться"
+
+[node name="StatusLabel" type="Label" parent="Center/Content/Panel/Body"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(0, 42)
+layout_mode = 2
+theme_override_colors/font_color = Color(0.7, 0.76, 0.85, 1)
+theme_override_font_sizes/font_size = 15
+text = "Создайте игру как хост или подключитесь по IP."
+autowrap_mode = 3
+
+[node name="Footer" type="HBoxContainer" parent="Center/Content"]
+layout_mode = 2
+theme_override_constants/separation = 12
+
+[node name="VersionLabel" type="Label" parent="Center/Content/Footer"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.470588, 0.529412, 0.619608, 1)
+theme_override_font_sizes/font_size = 14
+text = "v0.1.0"
+
+[node name="FooterSpacer" type="Control" parent="Center/Content/Footer"]
+layout_mode = 2
+size_flags_horizontal = 3
+
+[node name="RoleLabel" type="Label" parent="Center/Content/Footer"]
+unique_name_in_owner = true
+layout_mode = 2
+theme_override_colors/font_color = Color(0.838, 0.765, 0.62, 1)
+theme_override_font_sizes/font_size = 15
+text = "Локальная роль: Игрок"
+
+[node name="QuitButton" type="Button" parent="Center/Content/Footer"]
+unique_name_in_owner = true
+custom_minimum_size = Vector2(150, 38)
+layout_mode = 2
+theme_override_font_sizes/font_size = 15
+text = "Выход"

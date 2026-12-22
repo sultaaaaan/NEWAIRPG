@@ -1,0 +1,23 @@
+[gd_resource type="Resource" script_class="EnemyData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/combat/enemy_data.gd" id="1_enemy"]
+
+[resource]
+script = ExtResource("1_enemy")
+id = "goblin_chief"
+display_name = "Гоблин-вожак"
+description = "Вожак патруля. HD 2: HP 9, защита брони 13, атака +2, урон d8, мораль 8. Гибель вожака вызывает проверку морали у всего отряда."
+hd = 2
+hp = 9
+armor_class = 13
+armor_quality = 3
+attack_bonus = 2
+damage_sides = 8
+attack_mode = "melee"
+range_cells = 1
+speed_cells = 8
+morale = 8
+is_leader = true
+weapon_name = "тяжёлый тесак"
+weapon_quality = 3
+tags = Array[String](["goblinoid"])

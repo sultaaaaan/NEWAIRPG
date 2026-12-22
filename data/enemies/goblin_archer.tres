@@ -1,0 +1,23 @@
+[gd_resource type="Resource" script_class="EnemyData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/combat/enemy_data.gd" id="1_enemy"]
+
+[resource]
+script = ExtResource("1_enemy")
+id = "goblin_archer"
+display_name = "Гоблин-лучник"
+description = "Стрелок с коротким луком. HD 1: HP 4, защита брони 11, атака +1, урон d6 (дальность 12 клеток), мораль 6. В ближнем бою стрелять не может."
+hd = 1
+hp = 4
+armor_class = 11
+armor_quality = 1
+attack_bonus = 1
+damage_sides = 6
+attack_mode = "ranged"
+range_cells = 12
+speed_cells = 8
+morale = 6
+is_leader = false
+weapon_name = "короткий лук"
+weapon_quality = 3
+tags = Array[String](["goblinoid"])

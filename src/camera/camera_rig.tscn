@@ -1,0 +1,14 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/camera/camera_rig.gd" id="1_rig"]
+
+[node name="CameraRig" type="Node3D"]
+script = ExtResource("1_rig")
+
+[node name="Camera" type="Camera3D" parent="."]
+unique_name_in_owner = true
+projection = 1
+current = true
+size = 14.0
+near = 0.05
+far = 250.0

@@ -1,0 +1,20 @@
+[gd_resource type="Resource" script_class="ItemData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/actors/item_data.gd" id="1_item"]
+
+[resource]
+script = ExtResource("1_item")
+id = "half_plate"
+display_name = "Полулаты"
+description = "Half plate. Защита брони 15, 4 слота, качество 6."
+kind = 1
+slots = 4
+hands = 0
+max_quality = 6
+price_copper = 4000
+armor_defense = 15
+armor_bonus = 0
+damage_sides = 0
+attack_mode = "melee"
+range_cells = 0
+spell_id = ""

@@ -1,0 +1,20 @@
+[gd_resource type="Resource" script_class="ItemData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/actors/item_data.gd" id="1_item"]
+
+[resource]
+script = ExtResource("1_item")
+id = "spellbook_sleep"
+display_name = "Книга заклинаний: Сон"
+description = "Одна цель в пределах 40 футов совершает спасбросок против защиты INT заклинателя; при провале засыпает и не действует, пока не получит урон. 1 слот, обе руки, 1 раз в день."
+kind = 7
+slots = 1
+hands = 2
+max_quality = 0
+price_copper = 300
+armor_defense = 0
+armor_bonus = 0
+damage_sides = 0
+attack_mode = "melee"
+range_cells = 0
+spell_id = "sleep"
