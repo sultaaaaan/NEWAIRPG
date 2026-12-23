@@ -140,6 +140,10 @@ var _enemy_timer: float = 0.0
 var _enemy_target_id: String = ""
 var _enemy_move_path: Array[Vector2i] = []
 
+## M1.6: колбэк для AlifeSimulation: note_npc_threat(world_npc_id, attacker_team) при уроне NPC.
+## Задаёт NetSession; в автономных юнит-тестах может быть пустым.
+var npc_damaged_callback: Callable = Callable()
+
 
 # --- Запуск ---
 
@@ -359,6 +363,58 @@ func join_hero(hero: KnaveHero, desired_cell: Vector2i) -> Dictionary:
 		c.id
 	)
 	changed.emit()
+	return {"ok": true, "error": "", "cell": cell, "yaw": c.yaw, "combatant": c}
+
+
+## Ввести в идущий бой NPC мира (M1.6). team — "heroes"/"enemies" по матрице отношений.
+## NPC встаёт на ближайшую свободную клетку к desired_cell (своей текущей клетке) и в очередь
+## сразу после активного участника. side_info — результат RelationshipMatrix.resolve_side().
+## Возвращает {ok, error, cell, yaw, combatant}.
+func join_npc(npc: WorldNpc, desired_cell: Vector2i, team: String, side_info: Dictionary = {}, emit_change: bool = true) -> Dictionary:
+	if status != Status.ACTIVE:
+		return {"ok": false, "error": "Сейчас нет активного боя", "cell": desired_cell, "yaw": 0.0, "combatant": null}
+	if npc == null:
+		return {"ok": false, "error": "NPC не найден", "cell": desired_cell, "yaw": 0.0, "combatant": null}
+	if team != Combatant.TEAM_HEROES and team != Combatant.TEAM_ENEMIES:
+		return {"ok": false, "error": "Неизвестная сторона NPC: %s" % team, "cell": desired_cell, "yaw": 0.0, "combatant": null}
+	if _combatants.has(npc.id):
+		return {"ok": false, "error": "NPC уже участвует в бою", "cell": desired_cell, "yaw": 0.0, "combatant": null}
+	if npc.hp <= 0:
+		return {"ok": false, "error": "NPC без сознания и не может вступить в бой", "cell": desired_cell, "yaw": 0.0, "combatant": null}
+	var blocked: Dictionary = _blocked_cells("")
+	var cell: Vector2i = CombatGrid.nearest_free_cell(desired_cell, blocked)
+	if not CombatGrid.is_free(cell, blocked):
+		return {"ok": false, "error": "На арене нет свободной клетки для входа NPC", "cell": desired_cell, "yaw": 0.0, "combatant": null}
+	var c: Combatant = _make_npc(npc, cell, team)
+	c.side_reason = str(side_info.get("reason", ""))
+	c.side_detail = side_info.duplicate(true)
+	c.finished = false
+	c.action_used = false
+	c.movement_left = c.effective_speed()
+	_combatants[c.id] = c
+	_order.append(c.id)
+	if team == Combatant.TEAM_ENEMIES:
+		_total_enemies += 1
+	# В очередь — сразу после текущего активного участника (успеет сходить в этом же раунде).
+	var insert_at: int = _turn_order.size()
+	if _turn_index >= 0:
+		insert_at = clampi(_turn_index + 1, 0, _turn_order.size())
+	_turn_order.insert(insert_at, c.id)
+	var opponent: Combatant = _nearest_opponent(c)
+	if opponent != null:
+		_face_towards(c, opponent.cell)
+	_log_add(
+		"join",
+		"%s вступает в бой на стороне %s (%s; клетка (%d, %d))." % [
+			c.display_name,
+			"героев" if team == Combatant.TEAM_HEROES else "противников",
+			RelationshipMatrix.reason_label(c.side_reason),
+			cell.x, cell.y,
+		],
+		c.id
+	)
+	if emit_change:
+		changed.emit()
 	return {"ok": true, "error": "", "cell": cell, "yaw": c.yaw, "combatant": c}
 
 
@@ -761,7 +817,7 @@ func gm_force_morale(target_id: String) -> Dictionary:
 	if not bool(check["ok"]):
 		return {"ok": false, "error": str(check["error"]), "total": 0, "morale": 0, "fled": false, "roll": {}}
 	var c: Combatant = check["combatant"] as Combatant
-	if not c.is_enemy():
+	if not c.uses_ai() or c.team != Combatant.TEAM_ENEMIES:
 		return {"ok": false, "error": "Проверка морали доступна только противникам", "total": 0, "morale": 0, "fled": false, "roll": {}}
 	if c.fled:
 		return {"ok": false, "error": "%s уже сбежал" % c.display_name, "total": 0, "morale": c.morale, "fled": true, "roll": {}}
@@ -872,7 +928,7 @@ func step(delta: float) -> void:
 	while status == Status.ACTIVE and remaining > 0.0 and guard < 1000:
 		guard += 1
 		var enemy: Combatant = get_active_combatant()
-		if enemy == null or not enemy.is_enemy():
+		if enemy == null or not enemy.uses_ai():
 			break
 		if _enemy_timer > remaining:
 			_enemy_timer -= remaining
@@ -976,7 +1032,7 @@ func _combatant_snapshot(c: Combatant) -> Dictionary:
 	var is_active: bool = status == Status.ACTIVE and _active_combatant_id() == c.id
 	var can_act: bool = (
 		is_active
-		and c.team == Combatant.TEAM_HEROES
+		and c.is_hero()
 		and c.conscious and c.alive and not c.fled and not c.finished and not c.asleep
 	)
 	if can_act:
@@ -987,6 +1043,10 @@ func _combatant_snapshot(c: Combatant) -> Dictionary:
 		"team": c.team,
 		"peer_id": c.peer_id,
 		"index": c.index,
+		"world_npc_id": c.world_npc_id,
+		"faction_id": c.faction_id,
+		"side_reason": c.side_reason,
+		"side_detail": c.side_detail.duplicate(true),
 		"name": c.display_name,
 		"cell": c.cell,
 		"yaw": c.yaw,
@@ -1066,6 +1126,7 @@ func _make_enemy(data: EnemyData, index: int, cell: Vector2i) -> Combatant:
 	c.speed_cells = data.speed_cells
 	c.morale = data.morale
 	c.is_leader = data.is_leader
+	c.faction_id = _definition.enemy_faction_id if _definition != null else "goblins"
 	c.weapon_item_id = data.id
 	c.weapon_name = data.weapon_name
 	c.weapon_damage_sides = data.damage_sides
@@ -1082,6 +1143,7 @@ func _make_hero(hero: KnaveHero, cell: Vector2i) -> Combatant:
 	c.kind = Combatant.KIND_HERO
 	c.team = Combatant.TEAM_HEROES
 	c.peer_id = hero.peer_id
+	c.faction_id = "heroes"
 	c.display_name = hero.display_name
 	c.cell = cell
 	c.hp = hero.hp
@@ -1097,6 +1159,47 @@ func _make_hero(hero: KnaveHero, cell: Vector2i) -> Combatant:
 	c.speed_cells = GridMetrics.BASE_SPEED_CELLS
 	c.alive = hero.hp > -1
 	c.conscious = hero.hp > 0
+	return c
+
+
+## M1.6: боец из мирного NPC (WorldNpc), втянутого в бой на стороне heroes/enemies.
+## Стат-блок Knave: HD, HP, ЗЩ, атака, урон dX, мораль; спасброски +HD.
+func _make_npc(npc: WorldNpc, cell: Vector2i, team: String) -> Combatant:
+	var c: Combatant = Combatant.new()
+	c.id = npc.id
+	c.kind = Combatant.KIND_NPC
+	c.team = team
+	c.world_npc_id = npc.id
+	c.faction_id = npc.faction_id
+	c.index = _order.size()
+	c.display_name = npc.display_name
+	c.cell = cell
+	c.hp = npc.hp
+	c.max_hp = npc.max_hp
+	c.base_armor_class = npc.armor_class
+	c.armor_quality = 0
+	c.armor_max_quality = 0
+	c.hd = npc.hd
+	c.attack_bonus = npc.attack_bonus
+	c.str_bonus = npc.hd
+	c.dex_bonus = npc.hd
+	c.con_bonus = npc.hd
+	c.int_bonus = npc.hd
+	c.wis_bonus = npc.hd
+	c.speed_cells = GridMetrics.BASE_SPEED_CELLS
+	c.morale = npc.morale
+	c.is_leader = false
+	c.weapon_item_id = npc.archetype_id
+	c.weapon_name = "оружие (%s)" % npc.display_name
+	c.weapon_damage_sides = npc.damage_sides
+	c.weapon_attack_mode = "melee"
+	c.weapon_range_cells = 1
+	c.weapon_quality = 0
+	c.weapon_max_quality = 0
+	c.alive = npc.hp > -1
+	c.conscious = npc.hp > 0
+	if npc.yaw != 0.0:
+		c.yaw = npc.yaw
 	return c
 
 
@@ -1295,7 +1398,8 @@ func _start_enemy_turn(c: Combatant) -> void:
 	_enemy_timer = _paced(ENEMY_THINK_DELAY)
 	_enemy_target_id = ""
 	_enemy_move_path.clear()
-	var target: Combatant = _nearest_hero(c.cell)
+	# Любой не-герой (противник встречи или втянутый NPC) атакует ближайшего противника по команде.
+	var target: Combatant = _nearest_opponent(c)
 	if target == null:
 		return
 	_enemy_target_id = target.id
@@ -1450,8 +1554,10 @@ func _validate_hero_turn(peer_id: int) -> Dictionary:
 		return {"ok": false, "error": "Ход уже завершён", "combatant": c}
 	if _active_combatant_id() != c.id:
 		var active: Combatant = get_active_combatant()
-		if active != null and active.is_enemy():
-			return {"ok": false, "error": "Сейчас ходят противники", "combatant": c}
+		if active != null and active.uses_ai():
+			if active.team == Combatant.TEAM_ENEMIES:
+				return {"ok": false, "error": "Сейчас ходят противники", "combatant": c}
+			return {"ok": false, "error": "Сейчас ход другого участника", "combatant": c}
 		return {"ok": false, "error": "Сейчас не ваш ход", "combatant": c}
 	return {"ok": true, "error": "", "combatant": c}
 
@@ -1613,7 +1719,7 @@ func _execute_attack(c: Combatant, t: Combatant, profile_override: Dictionary = 
 	var profile: Dictionary = profile_override if not profile_override.is_empty() else _weapon_profile(c)
 	var ability: String = str(profile["ability"])
 	var attack_mode: String = str(profile["attack_mode"])
-	var bonus: int = c.effective_attack_bonus() if c.is_enemy() else c.save_bonus(ability)
+	var bonus: int = c.save_bonus(ability) if c.is_hero() else c.effective_attack_bonus()
 	var target_ac: int = _armor_class(t)
 	var mode: String = _roll_mode(c, t, attack_mode == "melee")
 	var label: String = "Атака: %s → %s (%s)" % [c.display_name, t.display_name, str(profile["weapon_name"])]
@@ -1675,6 +1781,9 @@ func _apply_damage(t: Combatant, amount: int, source: Combatant = null) -> void:
 		var hero: KnaveHero = _roster.get_hero(t.peer_id)
 		if hero != null:
 			hero.hp = t.hp
+	elif t.is_npc() and source != null and npc_damaged_callback.is_valid():
+		# Прямое нападение стороны на NPC — вход в матрицу отношений (уровень «угроза»).
+		npc_damaged_callback.call(t.world_npc_id, source.team)
 	var woke: bool = false
 	if t.asleep and t.hp > 0:
 		t.asleep = false
@@ -1692,13 +1801,13 @@ func _apply_damage(t: Combatant, amount: int, source: Combatant = null) -> void:
 			_log_add("unconscious", "%s теряет сознание (0 HP)." % t.display_name, t.id, source_id)
 	elif woke:
 		_log_add("wake", "%s просыпается от урона." % t.display_name, t.id, source_id)
-	if status == Status.ACTIVE and t.is_enemy():
+	if status == Status.ACTIVE and t.uses_ai() and t.team == Combatant.TEAM_ENEMIES:
 		_handle_morale_triggers(t)
 	_check_end_conditions()
 
 
 func _degrade_attacker_weapon(c: Combatant) -> String:
-	if c.is_enemy():
+	if c.uses_ai():
 		if c.weapon_max_quality > 0 and c.weapon_quality > 0:
 			c.weapon_quality -= 1
 			if c.weapon_quality <= 0:
@@ -1758,7 +1867,7 @@ func _handle_morale_triggers(t: Combatant) -> void:
 		var out_count: int = 0
 		for c_variant: Variant in _combatants.values():
 			var c: Combatant = c_variant as Combatant
-			if c.is_enemy() and c.is_out():
+			if c.uses_ai() and c.team == Combatant.TEAM_ENEMIES and c.is_out():
 				out_count += 1
 		if out_count * 2 >= _total_enemies:
 			_morale_half_triggered = true
@@ -1775,7 +1884,7 @@ func _handle_morale_triggers(t: Combatant) -> void:
 func _roll_morale_for_group(reason: String) -> void:
 	for c_id: String in _order.duplicate():
 		var c: Combatant = _combatants[c_id] as Combatant
-		if c.is_enemy() and c.conscious and c.alive and not c.fled and not c.asleep:
+		if c.uses_ai() and c.team == Combatant.TEAM_ENEMIES and c.conscious and c.alive and not c.fled and not c.asleep:
 			_roll_morale_for_combatant(c, reason)
 		if status != Status.ACTIVE:
 			return
@@ -1783,7 +1892,7 @@ func _roll_morale_for_group(reason: String) -> void:
 
 ## Проверка морали: 2d6 строго выше рейтинга — противник бежит. Возвращает запись броска или {}.
 func _roll_morale_for_combatant(c: Combatant, reason: String) -> Dictionary:
-	if not c.is_enemy() or c.fled or not c.conscious or not c.alive or c.asleep:
+	if not c.uses_ai() or c.team != Combatant.TEAM_ENEMIES or c.fled or not c.conscious or not c.alive or c.asleep:
 		return {}
 	var roll: Dictionary = _roll_dice(
 		6, 2, "morale", c.id, "Мораль: %s (%s)" % [c.display_name, reason],

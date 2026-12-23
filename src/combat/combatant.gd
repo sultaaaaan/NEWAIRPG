@@ -6,6 +6,7 @@ extends RefCounted
 
 const KIND_HERO: String = "hero"
 const KIND_ENEMY: String = "enemy"
+const KIND_NPC: String = "npc"
 const TEAM_HEROES: String = "heroes"
 const TEAM_ENEMIES: String = "enemies"
 
@@ -15,6 +16,13 @@ var kind: String = KIND_ENEMY
 var team: String = TEAM_ENEMIES
 var peer_id: int = 0
 var index: int = -1
+## --- M1.6: NPC из мира, втянутый в бой по матрице отношений ---
+## id постоянной записи мира ("npc:1"); пусто для героев и противников встречи.
+var world_npc_id: String = ""
+var faction_id: String = ""
+## Почему NPC на этой стороне: personal/threat/faction/reputation (см. RelationshipMatrix).
+var side_reason: String = ""
+var side_detail: Dictionary = {}
 var display_name: String = ""
 var cell: Vector2i = Vector2i.ZERO
 var yaw: float = 0.0
@@ -80,6 +88,15 @@ func is_hero() -> bool:
 
 func is_enemy() -> bool:
 	return kind == KIND_ENEMY
+
+
+func is_npc() -> bool:
+	return kind == KIND_NPC
+
+
+## Ходит под серверным ИИ (противники встречи и втянутые в бой NPC); герои ходят по вводу игрока.
+func uses_ai() -> bool:
+	return not is_hero()
 
 
 ## Выведен из боя: мёртв, без сознания или сбежал.

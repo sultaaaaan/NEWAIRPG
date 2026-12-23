@@ -1,0 +1,13 @@
+[gd_resource type="Resource" script_class="SquadData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/alife/data/squad_data.gd" id="1_squad"]
+
+[resource]
+script = ExtResource("1_squad")
+id = "merchant_caravan"
+display_name = "Караван гильдии"
+description = "Абстрактный отряд L1: возит товары по восточной стороне площади."
+faction_id = "merchants_guild"
+route_cells = Array[Vector2i]([Vector2i(8, 3), Vector2i(8, 5), Vector2i(6, 6), Vector2i(6, 3)])
+start_route_index = 0
+role_label = "Караван"

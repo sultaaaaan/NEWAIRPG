@@ -1,0 +1,25 @@
+[gd_resource type="Resource" script_class="NpcData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/world/npc_data.gd" id="1_npc"]
+
+[resource]
+script = ExtResource("1_npc")
+id = "npc_innkeeper"
+display_name = "Трактирщица"
+description = "Хлопочет у западного костра: днём варит похлёбку, ночью отдыхает. К конфликтам героев и гоблинов относится нейтрально."
+hd = 1
+hp = 4
+armor_class = 11
+attack_bonus = 1
+damage_sides = 4
+morale = 6
+move_speed = 2.8
+color = Color(0.85, 0.55, 0.45, 1)
+spawn_cell = Vector2i(-8, 3)
+patrol_cells = Array[Vector2i]([])
+tags = Array[String](["innkeeper", "villager", "crossroads"])
+faction_id = "villagers"
+squad_id = ""
+schedule = Array[Dictionary]([{ "start": 360, "end": 1320, "activity": "object", "object_kind": "campfire", "label": "Готовит похлёбку" }, { "start": 1320, "end": 360, "activity": "object", "object_kind": "bed", "label": "Сон в общей койке" }])
+reputation = {}
+personal_relations = {}

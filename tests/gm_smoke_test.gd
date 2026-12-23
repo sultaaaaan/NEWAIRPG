@@ -99,7 +99,7 @@ func _rolls_by_actor_kind(snapshot: Dictionary, kind: String, actor: String) -> 
 # --- 1. Контент ---
 
 func _test_content() -> void:
-	_check_eq(ContentDB.get_all_npcs().size(), 2, "2 архетипа NPC в data/actors")
+	_check_eq(ContentDB.get_all_npcs().size(), 8, "8 архетипов NPC в data/actors (M1.6)")
 	_check_eq(ContentDB.get_all_props().size(), 3, "3 объекта в data/props")
 	var guard: NpcData = ContentDB.get_npc("npc_guard")
 	var merchant: NpcData = ContentDB.get_npc("npc_merchant")
@@ -111,10 +111,10 @@ func _test_content() -> void:
 		_check_eq(guard.effective_attack_bonus(), 1, "стражник: атака +1")
 		_check_eq(guard.morale, 8, "стражник: мораль 8")
 		_check(is_equal_approx(guard.move_speed, 2.4), "стражник: скорость 2.4 м/с")
-		_check_eq(guard.spawn_cell, Vector2i(-5, -3), "стражник стартует в (-5, -3)")
-		_check_eq(guard.patrol_cells, [Vector2i(-5, -3), Vector2i(-5, 3)] as Array[Vector2i], "маршрут патруля стражника")
+		_check_eq(guard.spawn_cell, Vector2i(-7, 4), "стражник стартует в (-7, 4) — вне стартовой ауры боя (M1.6)")
+		_check_eq(guard.patrol_cells, [Vector2i(-7, 4), Vector2i(-7, 6)] as Array[Vector2i], "маршрут патруля стражника")
 		_check_eq(merchant.patrol_cells.size(), 0, "торговец стоит на месте (без маршрута)")
-		_check_eq(merchant.spawn_cell, Vector2i(4, 3), "торговец стартует в (4, 3)")
+		_check_eq(merchant.spawn_cell, Vector2i(7, 5), "торговец стартует в (7, 5) — вне стартовой ауры боя (M1.6)")
 		_check(not merchant.description.is_empty() and not guard.description.is_empty(), "у NPC есть описание для инспектора")
 	for npc_id: String in ["npc_guard", "npc_merchant"]:
 		var npc: NpcData = ContentDB.get_npc(npc_id)
@@ -152,9 +152,9 @@ func _test_registry_initial_and_patrol() -> void:
 		return
 	_check_eq(guard.archetype_id, "npc_guard", "npc:1 — стражник")
 	_check_eq(merchant.archetype_id, "npc_merchant", "npc:2 — торговец")
-	_check(guard.position.is_equal_approx(GridMetrics.cell_center(Vector2i(-5, -3))), "стражник стоит в центре клетки (-5, -3)")
-	_check(merchant.position.is_equal_approx(GridMetrics.cell_center(Vector2i(4, 3))), "торговец стоит в центре клетки (4, 3)")
-	_check_eq(guard.cell(), Vector2i(-5, -3), "cell() стражника")
+	_check(guard.position.is_equal_approx(GridMetrics.cell_center(Vector2i(-7, 4))), "стражник стоит в центре клетки (-7, 4)")
+	_check(merchant.position.is_equal_approx(GridMetrics.cell_center(Vector2i(7, 5))), "торговец стоит в центре клетки (7, 5)")
+	_check_eq(guard.cell(), Vector2i(-7, 4), "cell() стражника")
 	_check_eq(guard.patrol_points.size(), 2, "у стражника 2 точки патруля")
 	_check_eq(merchant.patrol_points.size(), 0, "у торговца нет патруля")
 	_check(not guard.spawned_by_gm and not merchant.spawned_by_gm, "стартовые NPC не созданы Мастером")
@@ -163,8 +163,8 @@ func _test_registry_initial_and_patrol() -> void:
 	_check_eq(snapshot["order"], ["npc:1", "npc:2"] as Array, "порядок сущностей в снапшоте")
 	var npcs_snapshot: Dictionary = snapshot["npcs"] as Dictionary
 	_check_eq((npcs_snapshot["npc:1"] as Dictionary)["name"], "Стражник перекрёстка", "снапшот: имя NPC")
-	_check_eq((npcs_snapshot["npc:1"] as Dictionary)["cell"], Vector2i(-5, -3), "снапшот: клетка NPC")
-	_check_eq((npcs_snapshot["npc:1"] as Dictionary)["patrol"], [Vector2i(-5, -3), Vector2i(-5, 3)] as Array, "снапшот: маршрут патруля")
+	_check_eq((npcs_snapshot["npc:1"] as Dictionary)["cell"], Vector2i(-7, 4), "снапшот: клетка NPC")
+	_check_eq((npcs_snapshot["npc:1"] as Dictionary)["patrol"], [Vector2i(-7, 4), Vector2i(-7, 6)] as Array, "снапшот: маршрут патруля")
 	_check_eq((npcs_snapshot["npc:1"] as Dictionary)["armor_class"], 13, "снапшот: ЗЩ NPC")
 	_check_eq(bool((npcs_snapshot["npc:1"] as Dictionary)["possessed"]), false, "снапшот: NPC не вселён")
 	_check_eq(str(snapshot["possessed"]), "", "снапшот: possessed пуст")
@@ -179,7 +179,7 @@ func _test_registry_initial_and_patrol() -> void:
 	_check(is_equal_approx(guard.position.z, start_pos.z + 2.4), "за 1 с патруля стражник прошёл 2.4 м по +Z")
 	_check(is_equal_approx(guard.position.x, start_pos.x), "патруль идёт по прямой x = -5")
 	_check(is_equal_approx(absf(guard.yaw), PI), "стражник повёрнут по направлению движения (+Z → yaw ±π)")
-	_check(merchant.position.is_equal_approx(GridMetrics.cell_center(Vector2i(4, 3))), "торговец стоит на месте")
+	_check(merchant.position.is_equal_approx(GridMetrics.cell_center(Vector2i(7, 5))), "торговец стоит на месте")
 	_check(guard.velocity.length() > 2.0, "у идущего стражника ненулевая скорость")
 	# На паузе (ai_enabled = false) патруль стоит.
 	var paused_pos: Vector3 = guard.position
@@ -191,7 +191,7 @@ func _test_registry_initial_and_patrol() -> void:
 	for _i: int in range(120):
 		registry.step(0.05, true)
 		max_z = maxf(max_z, guard.position.z)
-	var end_waypoint_z: float = GridMetrics.cell_center(Vector2i(-5, 3)).z
+	var end_waypoint_z: float = guard.patrol_points[1].z
 	_check(max_z <= end_waypoint_z + 0.35, "стражник не уходит дальше конечной точки маршрута")
 	_check(max_z >= end_waypoint_z - 0.35, "стражник доходит до дальней точки (-5, 3)")
 	_check(guard.position.z < max_z - 0.3, "дойдя до конца, стражник разворачивается обратно")
@@ -212,7 +212,7 @@ func _test_registry_possess_and_manual() -> void:
 	_check_eq((((registry.get_snapshot()["npcs"] as Dictionary)["npc:1"] as Dictionary)["possessed"]), true, "снапшот: possessed = true")
 	# Вселённый NPC не патрулирует даже при включённом ИИ.
 	registry.step(1.0, true)
-	_check(guard.position.is_equal_approx(GridMetrics.cell_center(Vector2i(-5, -3))), "вселённый NPC не патрулирует сам")
+	_check(guard.position.is_equal_approx(GridMetrics.cell_center(Vector2i(-7, 4))), "вселённый NPC не патрулирует сам")
 	# Ручной ввод работает и при выключенном ИИ (пауза): скорость ×1.4.
 	var start_pos: Vector3 = guard.position
 	_check(registry.set_manual_input(Vector3(1.0, 0.0, 0.0)), "ручной ввод принят для вселённого NPC")

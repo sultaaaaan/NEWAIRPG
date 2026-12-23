@@ -17,3 +17,4 @@ trigger_cell = Vector2i(0, -4)
 trigger_radius = 1
 find_spellbooks = Array[String](["spellbook_sleep"])
 one_shot = true
+enemy_faction_id = "goblins"

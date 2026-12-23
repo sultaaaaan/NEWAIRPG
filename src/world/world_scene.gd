@@ -909,6 +909,9 @@ func _placeholder_for_target(target_id: String) -> HeroPlaceholder:
 		return _heroes.get(int(target_id.trim_prefix("hero:"))) as HeroPlaceholder
 	if target_id.begins_with("enemy:"):
 		return _enemies.get(target_id) as HeroPlaceholder
+	# M1.6: NPC, втянутый в бой из мира, использует свою фигурку в _npcs (id вида "npc:N").
+	if target_id.begins_with("npc:"):
+		return _npcs.get(target_id) as HeroPlaceholder
 	return null
 
 

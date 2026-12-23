@@ -1,0 +1,11 @@
+[gd_resource type="Resource" script_class="FactionData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/alife/data/faction_data.gd" id="1_faction"]
+
+[resource]
+script = ExtResource("1_faction")
+id = "villagers"
+display_name = "Поселенцы"
+description = "Мирные жители Перекрёстка. Строго нейтральны к сторонам боя: пугаются и уходят."
+color = Color(0.7, 0.62, 0.45, 1)
+relations = { "heroes": 0, "goblins": 0, "crossroads_guard": 20, "merchants_guild": 10 }

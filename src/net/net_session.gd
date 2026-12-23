@@ -84,8 +84,10 @@ var _encounter: Encounter = null
 var _encounter_outcome_emitted: bool = false
 var _trigger_consumed: bool = false
 var _world: WorldEntityRegistry = null
+var _alife: AlifeSimulation = null
 var _gm: GmService = null
 var _last_pause_emitted: bool = false
+var _npc_combat_signature: String = ""
 var _last_gm_npc_input_seq: int = 0
 var _world_snapshot_accumulator: float = 0.0
 var _pending_display_name: String = ""
@@ -116,8 +118,18 @@ func _physics_process(delta: float) -> void:
 			_check_combat_aura_joins()
 		else:
 			_check_encounter_trigger()
-	if _world != null:
-		# Патруль NPC стоит на паузе и во время боя; вселённый NPC идёт по ручному вводу Мастера всегда.
+	if _alife != null:
+		# M1.6: A-Life seed — часы/L1 стоят на паузе и в бою; L2-акторы и бегство нейтралов идут,
+		# вселённый NPC управляется вручную и на паузе.
+		var focus_cells: Array[Vector2i] = _current_focus_cells()
+		if not focus_cells.is_empty():
+			_alife.update_focus(focus_cells)
+		var encounter_context: Dictionary = {}
+		if encounter_active and _encounter != null:
+			encounter_context = {"combatants": _encounter.get_combatants()}
+		_alife.step(delta, not gm_paused, encounter_active, encounter_context)
+	elif _world != null:
+		# Упрощённый режим без A-Life (юнит-тесты/совместимость).
 		_world.step(delta, not gm_paused and not encounter_active)
 	_world_snapshot_accumulator += delta
 	if _world_snapshot_accumulator >= WORLD_SNAPSHOT_INTERVAL:
@@ -244,11 +256,13 @@ func start_session() -> void:
 	_encounter_outcome_emitted = false
 	_trigger_consumed = false
 	latest_encounter = {}
-	# M1.5: NPC/объекты мира и сервис команд Мастера.
+	# M1.6: A-Life seed — регион Crossroads (8 NPC, 2 отряда-токена L1, smart objects, расписания).
 	_world = WorldEntityRegistry.new()
-	_world.configure()
+	_alife = AlifeSimulation.new()
+	_alife.configure(_world, null, int(start_snapshot.get("world_seed", 0)), _current_focus_cells())
 	_gm = GmService.new()
-	_gm.configure(_world, _hero_roster)
+	_gm.configure(_world, _hero_roster, _alife)
+	_npc_combat_signature = ""
 	_last_pause_emitted = false
 	_last_gm_npc_input_seq = 0
 	latest_world_info = {}
@@ -929,8 +943,10 @@ func _start_encounter(definition: EncounterData, trigger_peer_id: int = 0) -> bo
 	if not start_error.is_empty():
 		_report_local_error(start_error)
 		return false
+	encounter.npc_damaged_callback = Callable(self, "_on_npc_damaged_in_combat")
 	_encounter = encounter
 	_encounter_outcome_emitted = false
+	_npc_combat_signature = ""
 	# Участники встают на боевые клетки (их предсказание на паузе до конца боя);
 	# герои вне ауры остаются на своих местах и продолжают движение в реальном времени.
 	for hero: KnaveHero in _hero_roster.get_heroes():
@@ -938,6 +954,8 @@ func _start_encounter(definition: EncounterData, trigger_peer_id: int = 0) -> bo
 		if combatant == null:
 			continue
 		_movement_sim.place_hero(hero.peer_id, GridMetrics.cell_center(combatant.cell), combatant.yaw)
+	# M1.6: NPC в ауре боя втягиваются по матрице отношений (или пугаются и уходят).
+	_pull_npcs_into_combat_aura()
 	_broadcast_world_snapshot()
 	EventBus.encounter_started.emit(hash(definition.id))
 	_update_pause_signal()
@@ -970,6 +988,109 @@ func _check_combat_aura_joins() -> void:
 		var join_cell: Vector2i = result.get("cell", cell) as Vector2i
 		_movement_sim.place_hero(hero.peer_id, GridMetrics.cell_center(join_cell), float(result.get("yaw", 0.0)))
 		_broadcast_world_snapshot()
+	# Свободные NPC, оказавшиеся в ауре: союзники/враги входят в бой, нейтралы пугаются.
+	_pull_npcs_into_combat_aura()
+
+
+## Клетки фокуса A-Life — позиции героев-игроков (для пузыря L2 и гистерезиса).
+func _current_focus_cells() -> Array[Vector2i]:
+	var cells: Array[Vector2i] = []
+	if _movement_sim == null or _session_service == null:
+		return cells
+	for participant_variant: Variant in _session_service.get_snapshot().get("participants", []):
+		var participant: Dictionary = participant_variant as Dictionary
+		if str(participant.get("role", "")) != SessionService.ROLE_PLAYER:
+			continue
+		var state: HeroMotionState = _movement_sim.get_hero_state(int(participant.get("peer_id", 0)))
+		if state != null:
+			cells.append(GridMetrics.world_to_cell(state.position))
+	return cells
+
+
+## NPC в ауре боя: RelationshipMatrix решает сторону (герои/противники/нейтралитет).
+## Союзник/враг входит в Encounter.join_npc; нейтрал не входит в очередь и уходит (L2-бегство).
+func _pull_npcs_into_combat_aura() -> void:
+	if _alife == null or _world == null or _encounter == null or not _encounter.is_active():
+		return
+	var participants: Dictionary = RelationshipMatrix.participants_from_encounter(_encounter)
+	var standing_cells: Array[Vector2i] = []
+	for combatant: Combatant in _encounter.get_combatants():
+		if combatant.alive and combatant.conscious and not combatant.fled:
+			standing_cells.append(combatant.cell)
+	var joined_any: bool = false
+	for npc: WorldNpc in _world.get_npcs():
+		if npc.in_combat or npc.hp <= 0:
+			continue
+		var npc_cell: Vector2i = npc.cell()
+		if not _encounter.is_cell_in_aura(npc_cell):
+			continue
+		var npc_data: NpcData = ContentDB.get_npc(npc.archetype_id)
+		if npc_data == null:
+			continue
+		var record: Dictionary = _alife.get_record(npc.id)
+		if record.is_empty():
+			continue
+		var side_info: Dictionary = RelationshipMatrix.resolve_side(npc_data, record.get("threat_by", {}) as Dictionary, participants)
+		var side: String = str(side_info.get("side", RelationshipMatrix.SIDE_NEUTRAL))
+		if side == RelationshipMatrix.SIDE_NEUTRAL:
+			var threat_center: Vector2i = _nearest_cell(npc_cell, standing_cells)
+			_alife.flee_npc(npc.id, threat_center, _encounter.aura_cells())
+			continue
+		var result: Dictionary = _encounter.join_npc(npc, npc_cell, side, side_info, false)
+		if not bool(result.get("ok", false)):
+			continue
+		var join_cell: Vector2i = result.get("cell", npc_cell) as Vector2i
+		var join_yaw: float = float(result.get("yaw", 0.0))
+		_alife.on_npc_joined_combat(npc.id, side, side_info)
+		npc.position = GridMetrics.cell_center(join_cell)
+		npc.yaw = join_yaw
+		npc.velocity = Vector3.ZERO
+		joined_any = true
+	if joined_any:
+		_sync_npcs_from_encounter()
+		_broadcast_encounter()
+		_broadcast_world_snapshot()
+
+
+func _nearest_cell(from_cell: Vector2i, cells: Array[Vector2i]) -> Vector2i:
+	var best: Vector2i = from_cell
+	var best_distance: int = 1 << 30
+	for cell: Vector2i in cells:
+		var dist: int = GridMetrics.manhattan_distance(from_cell, cell)
+		if dist < best_distance:
+			best_distance = dist
+			best = cell
+	return best
+
+
+## Колбэк Encounter: сторону атаковали этого NPC — фиксируем для уровня «угроза» матрицы отношений.
+func _on_npc_damaged_in_combat(npc_id: String, attacker_team: String) -> void:
+	if _alife != null:
+		_alife.note_npc_threat(npc_id, attacker_team)
+
+
+## Синхронизировать бойцов-NPC с A-Life (HP/клетка/состояние). При изменении состава/HP
+## рассылает надёжный world_info (частая позиционная синхронизация идёт через 20-Гц снапшот).
+func _sync_npcs_from_encounter() -> void:
+	if _alife == null or _encounter == null:
+		return
+	var parts: Array[String] = []
+	var active: bool = _encounter.is_active()
+	for combatant: Combatant in _encounter.get_combatants():
+		if not combatant.is_npc():
+			continue
+		_alife.sync_npc_in_combat(
+			combatant.world_npc_id, combatant.hp, combatant.cell, combatant.yaw,
+			active, combatant.alive, combatant.fled
+		)
+		if active:
+			parts.append("%s:%d:%s:%s" % [combatant.id, combatant.hp, str(combatant.alive), str(combatant.fled)])
+	parts.sort()
+	var signature: String = "|".join(parts) + "#%s#%s#%d" % [_encounter.status_key(), _encounter.outcome, _encounter.round_number]
+	if signature == _npc_combat_signature:
+		return
+	_npc_combat_signature = signature
+	_broadcast_world_info()
 
 
 func _on_encounter_changed() -> void:
@@ -990,6 +1111,8 @@ func _on_encounter_changed() -> void:
 					_movement_sim.place_hero(
 						combatant.peer_id, GridMetrics.cell_center(combatant.cell), combatant.yaw
 					)
+	# M1.6: позиции/HP/состояния NPC-бойцов переносятся в A-Life и реестр мира.
+	_sync_npcs_from_encounter()
 	if _encounter.status == Encounter.Status.ENDED:
 		# Возвращаем участников в исследование на их боевые клетки (или фиксируем павших на месте).
 		if _movement_sim != null and _hero_roster != null:
@@ -1091,6 +1214,10 @@ func _server_handle_gm_command(peer_id: int, action: String, payload: Dictionary
 	if action == "pause":
 		_update_pause_signal()
 		_broadcast_world_snapshot()
+	if action == "load_world":
+		# Загрузка могла сменить LOD/позиции NPC и объекты — шлём и быстрый снапшот движения.
+		_npc_combat_signature = ""
+		_broadcast_world_snapshot()
 	_broadcast_world_info()
 	_broadcast_gm_snapshot()
 
@@ -1121,6 +1248,8 @@ func _broadcast_world_info() -> void:
 		return
 	var world_info: Dictionary = _world.get_snapshot()
 	world_info["paused"] = _gm.paused
+	if _alife != null:
+		world_info["alife"] = _alife.get_snapshot()
 	_apply_world_info(world_info)
 	if mode != Mode.HOST:
 		return
@@ -1315,7 +1444,9 @@ func _reset_connection() -> void:
 	_encounter_outcome_emitted = false
 	_trigger_consumed = false
 	_world = null
+	_alife = null
 	_gm = null
+	_npc_combat_signature = ""
 	_last_pause_emitted = false
 	_last_gm_npc_input_seq = 0
 	latest_world_snapshot = {}

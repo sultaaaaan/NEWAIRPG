@@ -1,0 +1,25 @@
+[gd_resource type="Resource" script_class="NpcData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/world/npc_data.gd" id="1_npc"]
+
+[resource]
+script = ExtResource("1_npc")
+id = "npc_villager"
+display_name = "Селянин"
+description = "Греется у восточного костра и обсуждает новости. Нейтрален к любой стороне боя: при стычке пугается и уходит."
+hd = 1
+hp = 4
+armor_class = 11
+attack_bonus = 1
+damage_sides = 4
+morale = 6
+move_speed = 2.7
+color = Color(0.7, 0.62, 0.45, 1)
+spawn_cell = Vector2i(6, 6)
+patrol_cells = Array[Vector2i]([])
+tags = Array[String](["villager", "neutral", "crossroads"])
+faction_id = "villagers"
+squad_id = ""
+schedule = Array[Dictionary]([{ "start": 480, "end": 1200, "activity": "object", "object_kind": "campfire", "label": "Судачит у костра" }, { "start": 1200, "end": 480, "activity": "object", "object_kind": "bed", "label": "Сон в общей койке" }])
+reputation = {}
+personal_relations = {}

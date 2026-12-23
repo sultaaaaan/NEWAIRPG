@@ -45,6 +45,7 @@ func _run() -> void:
 	_test_hero_roster()
 	_test_combat_suite()
 	_test_gm_suite()
+	_test_alife_suite()
 	_test_project_settings()
 	_test_event_bus_and_app()
 	_test_session_service()
@@ -67,6 +68,15 @@ func _test_combat_suite() -> void:
 ## Юнит-тесты GM-консоли v0 (M1.5): NPC/объекты мира, вселение, пауза, арбитраж Knave, журнал — в GmSmokeTest.
 func _test_gm_suite() -> void:
 	var suite: GmSmokeTest = GmSmokeTest.new()
+	var result: Dictionary = suite.run_all()
+	_checks += int(result.get("checks", 0))
+	_failures += int(result.get("failures", 0))
+
+
+## Юнит-тесты A-Life seed v0 (M1.6): регион, часы, планировщик, расписания, smart objects,
+## L2↔L1, сейв/загрузка, матрица отношений и NPC в бою — в AlifeSmokeTest.
+func _test_alife_suite() -> void:
+	var suite: AlifeSmokeTest = AlifeSmokeTest.new()
 	var result: Dictionary = suite.run_all()
 	_checks += int(result.get("checks", 0))
 	_failures += int(result.get("failures", 0))
@@ -117,13 +127,16 @@ func _test_content_db() -> void:
 	_check_eq(ContentDB.count(), 1, "счётчик записей")
 	ContentDB.clear()
 	_check_eq(ContentDB.count(), 0, "clear очищает реестр")
-	_check_eq(ContentDB.reload_content(), 86, "reload_content загружает 77 предметов + 3 противника + 1 встречу + 2 NPC + 3 объекта (M1.5)")
-	_check_eq(ContentDB.count(), 86, "после reload_content в реестре 86 записей")
+	_check_eq(ContentDB.reload_content(), 99, "reload_content загружает 77 предметов + 3 противника + 1 встречу + 8 NPC + 3 объекта + 4 фракции + 2 отряда + 1 регион (M1.6)")
+	_check_eq(ContentDB.count(), 99, "после reload_content в реестре 99 записей")
 	_check_eq(ContentDB.get_all_items().size(), 77, "предметов 77 (74 Knave + 3 книги заклинаний)")
 	_check(ContentDB.get_all_enemies().size() == 3, "противников 3 (data/enemies)")
 	_check(ContentDB.get_all_encounters().size() == 1, "встреч 1 (data/encounters)")
-	_check(ContentDB.get_all_npcs().size() == 2, "NPC мира 2 (data/actors)")
+	_check(ContentDB.get_all_npcs().size() == 8, "NPC мира 8 (data/actors)")
 	_check(ContentDB.get_all_props().size() == 3, "объектов для спавна 3 (data/props)")
+	_check(ContentDB.get_all_factions().size() == 4, "фракций 4 (data/factions)")
+	_check(ContentDB.get_all_squads().size() == 2, "отрядов-токенов 2 (data/squads)")
+	_check(ContentDB.get_all_regions().size() == 1, "регионов 1 (data/regions)")
 	_check(ContentDB.has_item("gambeson"), "предмет gambeson доступен через ContentDB")
 	_check(ContentDB.has_enemy("goblin_chief"), "противник goblin_chief доступен через ContentDB")
 	_check(ContentDB.get_encounter("goblin_patrol") != null, "встреча goblin_patrol доступна через ContentDB")
@@ -276,7 +289,7 @@ func _test_knave_dice() -> void:
 
 func _test_knave_content() -> void:
 	_check_eq(ContentDB.get_all_items().size(), 77, "в ContentDB 77 предметов (74 Knave + 3 книги заклинаний M1.4)")
-	_check_eq(ContentDB.count(), 86, "в ContentDB 86 записей (77 предметов + 3 противника + 1 встреча + 2 NPC + 3 объекта)")
+	_check_eq(ContentDB.count(), 99, "в ContentDB 99 записей (77 предметов + 3 противника + 1 встреча + 8 NPC + 3 объекта + 4 фракции + 2 отряда + 1 регион)")
 	for item_id: String in StartingGearTables.all_item_ids():
 		_check(ContentDB.has_item(item_id), "предмет из таблиц Knave загружен: %s" % item_id)
 	_check_eq(StartingGearTables.WEAPON_IDS.size(), 6, "шесть категорий стартового оружия")
@@ -1059,8 +1072,13 @@ func _test_net_session_local() -> void:
 		_check(((hero_view["inventory"] as Dictionary)["held_uids"] as Array).has(net_weapon_uid), "оружие снова взято в руки через NetSession")
 		_check_eq(int(hero_view["hands_used"]), 2, "двуручное оружие снова занимает обе руки")
 
-		# M1.5: стартовые NPC и объекты мира в надёжном снапшоте и в снапшоте движения; команды Мастера игроку недоступны.
-		_check((NetSession.latest_world_info.get("npcs", {}) as Dictionary).size() == 2, "world_info содержит 2 стартовых NPC")
+		# M1.6: A-Life seed — в world_info есть секция alife, а в L2 вокруг одного героя 6 NPC из 8.
+		_check((NetSession.latest_world_info.get("npcs", {}) as Dictionary).size() >= 5 and (NetSession.latest_world_info.get("npcs", {}) as Dictionary).size() <= 10, "world_info содержит 5–10 материализованных L2 NPC")
+		_check(NetSession.latest_world_info.has("alife"), "world_info содержит секцию A-Life")
+		var alife_info: Dictionary = NetSession.latest_world_info.get("alife", {}) as Dictionary
+		_check_eq(int((alife_info.get("counts", {}) as Dictionary).get("records", 0)), 8, "A-Life: 8 постоянных записей NPC")
+		_check_eq(int((alife_info.get("counts", {}) as Dictionary).get("squads", 0)), 2, "A-Life: 2 отряда-токена L1")
+		_check_eq(str(alife_info.get("region_id", "")), "crossroads", "A-Life: регион crossroads")
 		_check(NetSession.latest_world_info.has("paused"), "world_info содержит признак паузы")
 		_check_eq((NetSession.latest_world_info.get("props", {}) as Dictionary).size(), 0, "на старте заспавненных объектов нет")
 		errors_before = _net_error_events
@@ -1563,8 +1581,14 @@ func _test_net_session_combat() -> void:
 		var round_before_end: int = int(snap.get("round", 0))
 		NetSession.combat_end_turn()
 		snap = NetSession.latest_encounter
-		_check_eq(str(snap.get("active_side", "")), "enemies", "после конца хода героя очередь у противника")
-		_check(await _wait_net_hero_turn(), "после ходов противников очередь снова дошла до героя")
+		var next_id: String = str(snap.get("active_combatant_id", ""))
+		var next_c: Dictionary = (snap.get("combatants", {}) as Dictionary).get(next_id, {}) as Dictionary
+		_check(next_id != "hero:1", "после конца хода героя ход перешёл другому участнику")
+		_check(
+			str(snap.get("active_side", "")) == "enemies" or str(next_c.get("kind", "")) == "npc",
+			"следующий участник — противник или втянутый в ауру NPC (M1.6)"
+		)
+		_check(await _wait_net_hero_turn(), "после ходов противников/союзников очередь снова дошла до героя")
 		snap = NetSession.latest_encounter
 		_check(int(snap.get("round", 0)) >= round_before_end + 1, "после хода героя и ходов противников начинается новый раунд")
 		if str(snap.get("status", "")) == "active":

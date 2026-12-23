@@ -1,0 +1,25 @@
+[gd_resource type="Resource" script_class="NpcData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/world/npc_data.gd" id="1_npc"]
+
+[resource]
+script = ExtResource("1_npc")
+id = "npc_caravan_guard"
+display_name = "Охранник каравана"
+description = "Сопровождает караван гильдии: днём патрулирует восточный угол, ночью спит в общей койке."
+hd = 1
+hp = 6
+armor_class = 13
+attack_bonus = 1
+damage_sides = 6
+morale = 8
+move_speed = 2.6
+color = Color(0.62, 0.5, 0.3, 1)
+spawn_cell = Vector2i(6, 7)
+patrol_cells = Array[Vector2i]([Vector2i(6, 7), Vector2i(7, 7), Vector2i(8, 7)])
+tags = Array[String](["guard", "caravan", "crossroads"])
+faction_id = "merchants_guild"
+squad_id = "merchant_caravan"
+schedule = Array[Dictionary]([{ "start": 420, "end": 1260, "activity": "patrol", "object_kind": "", "label": "Сопровождает караван" }, { "start": 1260, "end": 420, "activity": "object", "object_kind": "bed", "label": "Ночлег караванщика" }])
+reputation = {}
+personal_relations = {}

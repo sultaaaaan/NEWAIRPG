@@ -1,0 +1,11 @@
+[gd_resource type="Resource" script_class="FactionData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/alife/data/faction_data.gd" id="1_faction"]
+
+[resource]
+script = ExtResource("1_faction")
+id = "goblins"
+display_name = "Гоблины"
+description = "Разрозненные гоблинские шайки. Враждебны всем оседлым фракциям и героям."
+color = Color(0.42, 0.68, 0.3, 1)
+relations = { "heroes": -70, "crossroads_guard": -90, "merchants_guild": -50, "villagers": -40 }

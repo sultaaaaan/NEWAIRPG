@@ -19,6 +19,8 @@ const CHECK_KIND: String = "gm_check"
 var registry: WorldEntityRegistry = null
 var roster: HeroRoster = null
 var dice: KnaveDice = null
+## M1.6: A-Life-слой (сейв/загрузка среза, постоянные записи NPC).
+var alife: AlifeSimulation = null
 var paused: bool = false
 var gm_log: Array[Dictionary] = []
 var last_reaction: Dictionary = {}
@@ -27,9 +29,10 @@ var last_result: String = ""
 var _log_seq: int = 0
 
 
-func configure(p_registry: WorldEntityRegistry, p_roster: HeroRoster) -> void:
+func configure(p_registry: WorldEntityRegistry, p_roster: HeroRoster, p_alife: AlifeSimulation = null) -> void:
 	registry = p_registry
 	roster = p_roster
+	alife = p_alife
 	dice = p_roster.get_dice() if p_roster != null else null
 	paused = false
 	gm_log.clear()
@@ -70,7 +73,9 @@ func execute(action: String, payload: Dictionary, encounter: Encounter) -> Dicti
 func handle_gm_disconnected() -> bool:
 	var changed: bool = false
 	if registry != null and not registry.get_possessed_npc_id().is_empty():
-		registry.release_npc()
+		var released_id: String = registry.release_npc()
+		if alife != null:
+			alife.on_npc_released(released_id)
 		changed = true
 	if paused:
 		paused = false
@@ -119,6 +124,10 @@ func _execute(action: String, payload: Dictionary, encounter: Encounter) -> Dict
 			return _do_arbiter_morale(payload, encounter)
 		"arbiter_reaction":
 			return _do_arbiter_reaction()
+		"save_world":
+			return _do_save_world(payload, encounter)
+		"load_world":
+			return _do_load_world(payload, encounter)
 		_:
 			return _fail("Неизвестная команда Мастера: %s" % action)
 
@@ -172,6 +181,8 @@ func _do_release() -> Dictionary:
 	var released_id: String = registry.release_npc()
 	if released_id.is_empty():
 		return _fail("Мастер ни в кого не вселён")
+	if alife != null:
+		alife.on_npc_released(released_id)
 	var npc: WorldNpc = registry.get_npc(released_id)
 	_log("Мастер освободил NPC «%s» (%s) — тот возвращается к патрулю." % [npc.display_name if npc != null else released_id, released_id])
 	return _ok("")
@@ -204,6 +215,9 @@ func _do_spawn_npc(payload: Dictionary) -> Dictionary:
 	if not bool(result.get("ok", false)):
 		return _fail(str(result.get("error", "Не удалось создать NPC")))
 	var npc: WorldNpc = registry.get_npc(str(result.get("id", "")))
+	# M1.6: заспавненный Мастером NPC получает постоянную A-Life-запись (участвует в save/load и LOD).
+	if alife != null and npc != null:
+		alife.adopt_gm_npc(npc.id)
 	var npc_cell: Vector2i = npc.cell() if npc != null else cell_value as Vector2i
 	_log("Мастер создал NPC «%s» (%s) в клетке (%d, %d)." % [npc.display_name if npc != null else archetype_id, str(result.get("id", "")), npc_cell.x, npc_cell.y])
 	return _ok("")
@@ -213,10 +227,48 @@ func _do_remove_entity(payload: Dictionary) -> Dictionary:
 	if registry == null:
 		return _fail("Мир недоступен")
 	var entity_id: String = str(payload.get("id", ""))
-	var error: String = registry.remove_entity(entity_id)
+	var error: String = ""
+	if alife != null and alife.has_npc_record(entity_id):
+		# NPC может быть в L1 (не материализован) — удаляем и постоянную запись, и реестр.
+		alife.remove_npc(entity_id)
+	else:
+		error = registry.remove_entity(entity_id)
 	if not error.is_empty():
 		return _fail(error)
 	_log("Мастер удалил сущность %s." % entity_id)
+	return _ok("")
+
+
+## --- M1.6: сохранение/загрузка среза мира ---
+
+func _do_save_world(payload: Dictionary, encounter: Encounter) -> Dictionary:
+	if alife == null:
+		return _fail("A-Life недоступен")
+	if encounter != null and encounter.is_active():
+		return _fail("Нельзя сохранить мир во время активного боя")
+	var slot: String = str(payload.get("slot", "quick")).strip_edges()
+	var path: String = AlifeSimulation.slot_path(slot)
+	var error: String = alife.save_to_file(path)
+	if not error.is_empty():
+		return _fail(error)
+	_log("Мастер сохранил мир в слот «%s»." % slot)
+	return _ok("")
+
+
+func _do_load_world(payload: Dictionary, encounter: Encounter) -> Dictionary:
+	if alife == null:
+		return _fail("A-Life недоступен")
+	if encounter != null and encounter.is_active():
+		return _fail("Нельзя загрузить мир во время активного боя")
+	# Загрузка снимает вселение (записи NPC заменяются).
+	if registry != null:
+		registry.release_npc()
+	var slot: String = str(payload.get("slot", "quick")).strip_edges()
+	var path: String = AlifeSimulation.slot_path(slot)
+	var error: String = alife.load_from_file(path)
+	if not error.is_empty():
+		return _fail(error)
+	_log("Мастер загрузил мир из слота «%s»." % slot)
 	return _ok("")
 
 

@@ -327,14 +327,14 @@ func _player_flow(world: Node) -> bool:
 
 	# 1. Стартовые NPC и патруль (до вмешательства Мастера).
 	var ready: bool = await _wait_until(
-		func() -> bool: return (_world_info().get("npcs", {}) as Dictionary).size() == 2 and _hero_count() == 2, 25.0
+		func() -> bool: return (_world_info().get("npcs", {}) as Dictionary).size() == 8 and _hero_count() == 2, 25.0
 	)
 	if not ready:
 		failures.append("мир/герои не готовы")
 	# Стартовые NPC уже в сцене и в движении: ждём, пока придут и world_info, и motion-снапшот.
-	await _wait_until(func() -> bool: return world.get("_npcs").size() == 2 and _has_npc_motion("npc:1"), 8.0)
-	if (world.get("_npcs") as Dictionary).size() != 2:
-		failures.append("в сцене мира не 2 фигурки NPC (%d)" % (world.get("_npcs") as Dictionary).size())
+	await _wait_until(func() -> bool: return world.get("_npcs").size() == 8 and _has_npc_motion("npc:1"), 8.0)
+	if (world.get("_npcs") as Dictionary).size() != 8:
+		failures.append("в сцене мира не 8 фигурок NPC (L2) (%d)" % (world.get("_npcs") as Dictionary).size())
 	var guard_start: Vector3 = _npc_pos("npc:1")
 	var merchant_start: Vector3 = _npc_pos("npc:2")
 	# Ждём движение стражника не дольше ~1.2 с и выходим сразу, как только он заметно сдвинулся
@@ -385,7 +385,7 @@ func _player_flow(world: Node) -> bool:
 	print("%s STEP 3 released_resumed=%s t=%d" % [tag, str(checks["released_resumed"]), Time.get_ticks_msec()])
 	if await _wait_until(
 		func() -> bool:
-			return (_world_info().get("props", {}) as Dictionary).size() == 1 and (_world_info().get("npcs", {}) as Dictionary).size() == 3,
+			return (_world_info().get("props", {}) as Dictionary).size() == 1 and (_world_info().get("npcs", {}) as Dictionary).size() == 9,
 		20.0
 	):
 		# Считываем состояние сразу в том же кадре, когда оно появилось (Мастер позже удалит объект).
@@ -397,7 +397,7 @@ func _player_flow(world: Node) -> bool:
 		if (
 			prop_is_crate
 			and (world.get("_props") as Dictionary).size() == 1
-			and (world.get("_npcs") as Dictionary).size() == 3
+			and (world.get("_npcs") as Dictionary).size() == 9
 		):
 			checks["spawn_seen"] = true
 		else:
@@ -409,7 +409,7 @@ func _player_flow(world: Node) -> bool:
 	if await _wait_until(
 		func() -> bool:
 			var info: Dictionary = _world_info()
-			return (info.get("props", {}) as Dictionary).is_empty() and (info.get("npcs", {}) as Dictionary).size() == 3,
+			return (info.get("props", {}) as Dictionary).is_empty() and (info.get("npcs", {}) as Dictionary).size() == 9,
 		15.0
 	):
 		await _wait_frames(6)
@@ -631,7 +631,7 @@ func _gm_flow(world: Node) -> bool:
 
 	# Ждём героев и NPC.
 	var ready: bool = await _wait_until(
-		func() -> bool: return (_world_info().get("npcs", {}) as Dictionary).size() == 2 and _hero_count() == 2, 30.0
+		func() -> bool: return (_world_info().get("npcs", {}) as Dictionary).size() == 8 and _hero_count() == 2, 30.0
 	)
 	if not ready:
 		failures.append("герои/NPC не готовы")
@@ -639,7 +639,7 @@ func _gm_flow(world: Node) -> bool:
 	var entity_list: Node = console.get("_entity_list") as Node
 	checks["entity_rows"] = entity_list != null and entity_list.get_child_count() >= 4
 	# Фигурки NPC в сцене Мастера.
-	checks["npc_nodes"] = (world.get("_npcs") as Dictionary).size() == 2
+	checks["npc_nodes"] = (world.get("_npcs") as Dictionary).size() == 8
 
 	# 1. Патруль до вмешательства (фиксированное окно ~1.2 с, чтобы игроки успели увидеть движение).
 	var guard_start: Vector3 = _npc_pos("npc:1")
@@ -712,13 +712,13 @@ func _gm_flow(world: Node) -> bool:
 	_select_option_containing(npc_option, "npc_merchant")
 	var spawn_npc_ok: bool = await _press_button_and_wait(
 		console, "Заспавнить NPC",
-		func() -> bool: return (_world_info().get("npcs", {}) as Dictionary).size() == 3, 8.0
+		func() -> bool: return (_world_info().get("npcs", {}) as Dictionary).size() == 9, 8.0
 	)
 	checks["spawn_npc"] = spawn_npc_ok
 	if not spawn_npc_ok:
 		failures.append("спавн NPC через консоль не сработал")
 	await _wait_frames(6)
-	checks["npc_nodes_after_spawn"] = (world.get("_npcs") as Dictionary).size() == 3
+	checks["npc_nodes_after_spawn"] = (world.get("_npcs") as Dictionary).size() == 9
 	# Пауза по реальному времени: даём обоим игрокам гарантированно увидеть состояние «ящик + новый NPC» до удаления ящика.
 	await create_timer(1.6, true).timeout
 	# Удаление объекта: выбрать «Объект · Ящик» в списке и нажать «Удалить сущность».
@@ -894,7 +894,7 @@ func _gm_flow(world: Node) -> bool:
 		failures.append("некорректный исход боя: %s" % outcome)
 	# После боя мир снова доступен, NPC на месте (2 стартовых + заспавненный торговец).
 	await _wait_frames(8)
-	checks["world_after_combat"] = (_world_info().get("npcs", {}) as Dictionary).size() == 3 and not bool(_world_info().get("paused", false))
+	checks["world_after_combat"] = (_world_info().get("npcs", {}) as Dictionary).size() == 9 and not bool(_world_info().get("paused", false))
 	print(
 		"[gm-sync:gm] GM_SYNC_OK=%s outcome=%s round=%d checks=%s failures=%s digest=%s"
 		% [str(failures.is_empty()), outcome, int(_encounter().get("round", 0)), str(checks), str(failures), _encounter_digest(_encounter())]

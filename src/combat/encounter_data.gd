@@ -17,6 +17,8 @@ extends Resource
 @export var find_spellbooks: Array[String] = []
 ## true — встреча срабатывает один раз за сессию.
 @export var one_shot: bool = true
+## Фракция противников для матрицы отношений (M1.6): к какой стороне присоединятся NPC.
+@export var enemy_faction_id: String = "goblins"
 
 
 func is_cell_in_trigger(cell: Vector2i) -> bool:

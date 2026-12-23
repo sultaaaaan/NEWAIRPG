@@ -1,0 +1,98 @@
+[gd_resource type="Resource" script_class="RegionData" load_steps=11 format=3]
+
+[ext_resource type="Script" path="res://src/alife/data/region_data.gd" id="1_region"]
+[ext_resource type="Script" path="res://src/alife/data/smart_object_data.gd" id="2_smart"]
+
+[sub_resource type="Resource" id="SmartObject_1"]
+script = ExtResource("2_smart")
+id = "smart_bed_guard"
+display_name = "Койка стражи"
+description = "Походная койка в казарме у северо-западной стены."
+kind = "bed"
+cell = Vector2i(-8, 7)
+capacity = 1
+tags = Array[String]([])
+
+[sub_resource type="Resource" id="SmartObject_2"]
+script = ExtResource("2_smart")
+id = "smart_bed_west"
+display_name = "Общая койка (запад)"
+description = "Нары для работников и поселенцев западной стороны."
+kind = "bed"
+cell = Vector2i(-6, 7)
+capacity = 3
+tags = Array[String]([])
+
+[sub_resource type="Resource" id="SmartObject_3"]
+script = ExtResource("2_smart")
+id = "smart_bed_merchant"
+display_name = "Тюфяк торговца"
+description = "Тюфяк в торговом углу за рынком."
+kind = "bed"
+cell = Vector2i(7, 7)
+capacity = 1
+tags = Array[String]([])
+
+[sub_resource type="Resource" id="SmartObject_4"]
+script = ExtResource("2_smart")
+id = "smart_bed_east"
+display_name = "Общая койка (восток)"
+description = "Нары для караванщиков и гостей восточной стороны."
+kind = "bed"
+cell = Vector2i(8, 7)
+capacity = 3
+tags = Array[String]([])
+
+[sub_resource type="Resource" id="SmartObject_5"]
+script = ExtResource("2_smart")
+id = "smart_campfire_west"
+display_name = "Костёр у казармы"
+description = "Костёр, у которого трактирщица готовит похлёбку."
+kind = "campfire"
+cell = Vector2i(-8, 4)
+capacity = 2
+tags = Array[String]([])
+
+[sub_resource type="Resource" id="SmartObject_6"]
+script = ExtResource("2_smart")
+id = "smart_campfire_east"
+display_name = "Костёр у рынка"
+description = "Костёр, где греются селяне и караванщики."
+kind = "campfire"
+cell = Vector2i(6, 5)
+capacity = 2
+tags = Array[String]([])
+
+[sub_resource type="Resource" id="SmartObject_7"]
+script = ExtResource("2_smart")
+id = "smart_workbench_blacksmith"
+display_name = "Верстак кузнеца"
+description = "Наковальня и верстак у восточной стены."
+kind = "workbench"
+cell = Vector2i(8, 4)
+capacity = 1
+tags = Array[String]([])
+
+[sub_resource type="Resource" id="SmartObject_8"]
+script = ExtResource("2_smart")
+id = "smart_market_stall"
+display_name = "Торговое место"
+description = "Прилавок у восточных ящиков."
+kind = "market_stall"
+cell = Vector2i(7, 5)
+capacity = 2
+tags = Array[String]([])
+
+[resource]
+script = ExtResource("1_region")
+id = "crossroads"
+display_name = "Перекрёсток"
+description = "Торговый перекрёсток на краю обжитых земель: площадь с колоннами, казарма стражи, рынок и караванный угол. Первый регион A-Life seed v0."
+npc_ids = Array[String](["npc_guard", "npc_merchant", "npc_blacksmith", "npc_innkeeper", "npc_hunter", "npc_villager", "npc_caravan_guard", "npc_goblin_scout"])
+squad_ids = Array[String](["guard_patrol", "merchant_caravan"])
+smart_objects = Array[ExtResource("2_smart")]([SubResource("SmartObject_1"), SubResource("SmartObject_2"), SubResource("SmartObject_3"), SubResource("SmartObject_4"), SubResource("SmartObject_5"), SubResource("SmartObject_6"), SubResource("SmartObject_7"), SubResource("SmartObject_8")])
+start_hour = 8
+start_minute = 0
+l2_inner_radius_cells = 14
+l2_outer_radius_cells = 17
+game_minutes_per_real_second = 5.0

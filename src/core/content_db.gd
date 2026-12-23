@@ -13,6 +13,9 @@ const ENEMIES_DIR: String = "res://data/enemies"
 const ENCOUNTERS_DIR: String = "res://data/encounters"
 const ACTORS_DIR: String = "res://data/actors"
 const PROPS_DIR: String = "res://data/props"
+const FACTIONS_DIR: String = "res://data/factions"
+const SQUADS_DIR: String = "res://data/squads"
+const REGIONS_DIR: String = "res://data/regions"
 
 var _entries: Dictionary = {}
 
@@ -21,7 +24,7 @@ func _ready() -> void:
 	reload_content()
 
 
-## Полностью перечитать контент из data/. Возвращает число загруженных записей (предметы + противники + встречи).
+## Полностью перечитать контент из data/. Возвращает число загруженных записей.
 func reload_content() -> int:
 	clear()
 	var loaded: int = 0
@@ -30,6 +33,9 @@ func reload_content() -> int:
 	loaded += _load_resources_from_dir(ENCOUNTERS_DIR, "encounter")
 	loaded += _load_resources_from_dir(ACTORS_DIR, "npc")
 	loaded += _load_resources_from_dir(PROPS_DIR, "prop")
+	loaded += _load_resources_from_dir(FACTIONS_DIR, "faction")
+	loaded += _load_resources_from_dir(SQUADS_DIR, "squad")
+	loaded += _load_resources_from_dir(REGIONS_DIR, "region")
 	return loaded
 
 
@@ -210,6 +216,91 @@ func get_all_props() -> Array[PropData]:
 	return props
 
 
+## --- M1.6: A-Life контент (фракции, отряды, регионы) ---
+
+func has_faction(faction_id: String) -> bool:
+	return not faction_id.is_empty() and _entries.get(StringName(faction_id)) is FactionData
+
+
+func get_faction(faction_id: String) -> FactionData:
+	if faction_id.is_empty():
+		return null
+	var value: Variant = _entries.get(StringName(faction_id))
+	if value is FactionData:
+		return value as FactionData
+	return null
+
+
+func get_all_factions() -> Array[FactionData]:
+	var factions: Array[FactionData] = []
+	for value_variant: Variant in _entries.values():
+		if value_variant is FactionData:
+			factions.append(value_variant as FactionData)
+	factions.sort_custom(
+		func(left: FactionData, right: FactionData) -> bool:
+			return left.id < right.id
+	)
+	return factions
+
+
+func has_squad(squad_id: String) -> bool:
+	return not squad_id.is_empty() and _entries.get(StringName(squad_id)) is SquadData
+
+
+func get_squad(squad_id: String) -> SquadData:
+	if squad_id.is_empty():
+		return null
+	var value: Variant = _entries.get(StringName(squad_id))
+	if value is SquadData:
+		return value as SquadData
+	return null
+
+
+func get_all_squads() -> Array[SquadData]:
+	var squads: Array[SquadData] = []
+	for value_variant: Variant in _entries.values():
+		if value_variant is SquadData:
+			squads.append(value_variant as SquadData)
+	squads.sort_custom(
+		func(left: SquadData, right: SquadData) -> bool:
+			return left.id < right.id
+	)
+	return squads
+
+
+func has_region(region_id: String) -> bool:
+	return not region_id.is_empty() and _entries.get(StringName(region_id)) is RegionData
+
+
+func get_region(region_id: String) -> RegionData:
+	if region_id.is_empty():
+		return null
+	var value: Variant = _entries.get(StringName(region_id))
+	if value is RegionData:
+		return value as RegionData
+	return null
+
+
+func get_all_regions() -> Array[RegionData]:
+	var regions: Array[RegionData] = []
+	for value_variant: Variant in _entries.values():
+		if value_variant is RegionData:
+			regions.append(value_variant as RegionData)
+	regions.sort_custom(
+		func(left: RegionData, right: RegionData) -> bool:
+			return left.id < right.id
+	)
+	return regions
+
+
+## Регион по умолчанию (v0 — crossroads, первый по алфавиту id).
+func get_default_region() -> RegionData:
+	var regions: Array[RegionData] = get_all_regions()
+	if regions.is_empty():
+		return null
+	return regions[0]
+
+
 func _load_resources_from_dir(dir_path: String, kind: String) -> int:
 	var loaded: int = 0
 	var dir: DirAccess = DirAccess.open(dir_path)
@@ -284,6 +375,36 @@ func _register_typed_resource(resource: Resource, resource_path: String, kind: S
 					return false
 			else:
 				push_warning("ContentDB: ресурс %s не является PropData" % resource_path)
+				return false
+		"faction":
+			if resource is FactionData:
+				entry_id = (resource as FactionData).id
+				expected_label = "фракции"
+				if entry_id.is_empty():
+					push_error("ContentDB: у фракции %s пустой id" % resource_path)
+					return false
+			else:
+				push_warning("ContentDB: ресурс %s не является FactionData" % resource_path)
+				return false
+		"squad":
+			if resource is SquadData:
+				entry_id = (resource as SquadData).id
+				expected_label = "отряда"
+				if entry_id.is_empty():
+					push_error("ContentDB: у отряда %s пустой id" % resource_path)
+					return false
+			else:
+				push_warning("ContentDB: ресурс %s не является SquadData" % resource_path)
+				return false
+		"region":
+			if resource is RegionData:
+				entry_id = (resource as RegionData).id
+				expected_label = "региона"
+				if entry_id.is_empty():
+					push_error("ContentDB: у региона %s пустой id" % resource_path)
+					return false
+			else:
+				push_warning("ContentDB: ресурс %s не является RegionData" % resource_path)
 				return false
 		_:
 			push_error("ContentDB: неизвестный вид контента '%s'" % kind)

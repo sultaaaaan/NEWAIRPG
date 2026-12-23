@@ -380,6 +380,17 @@ func _build_simulation_tab() -> Control:
 	column.add_child(_release_button)
 
 	column.add_child(HSeparator.new())
+	column.add_child(_make_label("A-Life (M1.6): сохранение и загрузка среза мира", 13, COLOR_TITLE))
+	var save_row: HBoxContainer = HBoxContainer.new()
+	save_row.add_theme_constant_override("separation", 6)
+	column.add_child(save_row)
+	var save_button: Button = _make_button("Сохранить мир", _on_save_world_pressed)
+	save_row.add_child(save_button)
+	var load_button: Button = _make_button("Загрузить мир", _on_load_world_pressed)
+	save_row.add_child(load_button)
+	column.add_child(_make_wrapped("Слот «quick» (user://saves/quick.json): часы, L1/L2-записи NPC, отряды-токены, smart objects, объекты Мастера. Во время активного боя сохранение и загрузка недоступны.", 11, COLOR_MUTED))
+
+	column.add_child(HSeparator.new())
 	column.add_child(_make_label("Сообщение игрокам:", 13, COLOR_TITLE))
 	var msg_row: HBoxContainer = HBoxContainer.new()
 	msg_row.add_theme_constant_override("separation", 6)
@@ -418,9 +429,14 @@ func _refresh_all() -> void:
 	var gm: Dictionary = NetSession.latest_gm
 	var npcs: Dictionary = info.get("npcs", {}) as Dictionary
 	var props: Dictionary = info.get("props", {}) as Dictionary
-	_status_label.text = "Симуляция: %s · NPC: %d · объектов: %d · бой: %s" % [
+	var alife: Dictionary = info.get("alife", {}) as Dictionary
+	var alife_clock: Dictionary = alife.get("clock", {}) as Dictionary
+	var alife_counts: Dictionary = alife.get("counts", {}) as Dictionary
+	_status_label.text = "Симуляция: %s · %s · L2 NPC: %d · L1 NPC: %d · отрядов L1: %d · объектов: %d · бой: %s" % [
 		"ПАУЗА (Мастер)" if bool(info.get("paused", false)) else "идёт",
-		npcs.size(), props.size(), _encounter_summary(),
+		str(alife_clock.get("full_text", "—")),
+		int(alife_counts.get("l2", npcs.size())), int(alife_counts.get("l1", 0)), int(alife_counts.get("squads", 0)),
+		props.size(), _encounter_summary(),
 	]
 	_refresh_world_tab(info, npcs, props)
 	_refresh_arbiter_tab(gm)
@@ -465,6 +481,25 @@ func _refresh_world_tab(info: Dictionary, npcs: Dictionary, props: Dictionary) -
 			var prop: Dictionary = props[entity_id] as Dictionary
 			var cell: Vector2i = prop.get("cell", Vector2i.ZERO)
 			_add_entity_row(entity_id, "Объект · %s · клетка (%d, %d)" % [str(prop.get("name", "")), cell.x, cell.y])
+	# M1.6: записи NPC вне пузыря (L1) и отряды-токены L1.
+	var alife: Dictionary = info.get("alife", {}) as Dictionary
+	var alife_records: Dictionary = alife.get("records", {}) as Dictionary
+	for record_id_variant: Variant in alife.get("record_order", []) as Array:
+		var record_id: String = str(record_id_variant)
+		var record: Dictionary = alife_records.get(record_id, {}) as Dictionary
+		if record.is_empty() or str(record.get("lod", "L2")) != "L1":
+			continue
+		_add_entity_row("alife:%s" % record_id, "NPC L1 · %s · вне пузыря" % str(record.get("name", record_id)))
+	var alife_squads: Dictionary = alife.get("squads", {}) as Dictionary
+	for squad_id_variant: Variant in alife.get("squad_order", []) as Array:
+		var squad_id: String = str(squad_id_variant)
+		var token: Dictionary = alife_squads.get(squad_id, {}) as Dictionary
+		if token.is_empty():
+			continue
+		var token_cell: Vector2i = token.get("token_cell", Vector2i.ZERO) as Vector2i
+		_add_entity_row("token:%s" % squad_id, "Отряд L1 · %s · клетка (%d, %d)" % [
+			str(token.get("name", squad_id)), token_cell.x, token_cell.y
+		])
 	if _entity_list.get_child_count() == 0:
 		_entity_list.add_child(_make_label("Нет данных мира.", 12, COLOR_MUTED))
 
@@ -477,7 +512,7 @@ func _refresh_world_tab(info: Dictionary, npcs: Dictionary, props: Dictionary) -
 	else:
 		_possess_button.text = "Вселиться в NPC"
 		_possess_button.disabled = not selected_is_npc
-	_remove_button.disabled = not (npcs.has(_selected_id) or props.has(_selected_id))
+	_remove_button.disabled = not (npcs.has(_selected_id) or props.has(_selected_id) or _selected_id.begins_with("alife:"))
 
 
 func _add_entity_row(entity_id: String, text: String) -> void:
@@ -498,6 +533,32 @@ func _build_inspector_text(
 	if _selected_id.is_empty():
 		return "Инспектор: выберите сущность в списке выше. Здесь появятся её характеристики, клетка, состояние и владелец (ИИ/Мастер)."
 	var world_snapshot: Dictionary = NetSession.latest_world_snapshot
+	var alife: Dictionary = info.get("alife", {}) as Dictionary
+	if _selected_id.begins_with("token:"):
+		var squad_id: String = _selected_id.trim_prefix("token:")
+		var token: Dictionary = (alife.get("squads", {}) as Dictionary).get(squad_id, {}) as Dictionary
+		if token.is_empty():
+			return "Отряд %s больше не существует." % squad_id
+		var cell: Vector2i = token.get("token_cell", Vector2i.ZERO) as Vector2i
+		return "%s — отряд-токен L1 (%s, фракция %s)\nРоль: %s · клетка токена (%d, %d) · шагов по маршруту: %d\nСостав: всего %d, в L1 %d, в L2 %d\n%s" % [
+			str(token.get("name", squad_id)), squad_id, str(token.get("faction_id", "")),
+			str(token.get("role_label", "")), cell.x, cell.y, int(token.get("steps", 0)),
+			(token.get("members_all", []) as Array).size(), (token.get("members_l1", []) as Array).size(),
+			(token.get("members_l2", []) as Array).size(),
+			"Токен движется по маршруту L1, пока участники вне пузыря L2.",
+		]
+	if _selected_id.begins_with("alife:"):
+		var record_id: String = _selected_id.trim_prefix("alife:")
+		var record: Dictionary = (alife.get("records", {}) as Dictionary).get(record_id, {}) as Dictionary
+		if record.is_empty():
+			return "Запись NPC %s больше не существует." % record_id
+		var rec_cell: Vector2i = record.get("cell", Vector2i.ZERO) as Vector2i
+		return "%s — NPC в L1 (%s, архетип %s)\nФракция: %s · отряд: %s\nLOD: L1 (снят с арены, ждёт возврата в пузырь L2)\nПозиция записи: клетка (%d, %d) · HP %d/%d · патруль %d\nЗанятие при возврате: по расписанию (%s)" % [
+			str(record.get("name", record_id)), record_id, str(record.get("archetype_id", "")),
+			str(record.get("faction_id", "")), str(record.get("squad_id", "")) if not str(record.get("squad_id", "")).is_empty() else "—",
+			rec_cell.x, rec_cell.y, int(record.get("hp", 0)), int(record.get("max_hp", 0)), int(record.get("patrol_index", 0)),
+			str(record.get("activity_label", "")),
+		]
 	if _selected_id.begins_with("hero:") and roster_heroes.has(int(_selected_id.trim_prefix("hero:"))):
 		var peer_id: int = int(_selected_id.trim_prefix("hero:"))
 		var hero: Dictionary = roster_heroes[peer_id] as Dictionary
@@ -543,6 +604,18 @@ func _build_inspector_text(
 			lines.append("Контроллер: ИИ · патруль: %s" % " → ".join(cells_text))
 		else:
 			lines.append("Контроллер: ИИ · стоит на месте (патрульного маршрута нет)")
+		var record: Dictionary = (alife.get("records", {}) as Dictionary).get(_selected_id, {}) as Dictionary
+		lines.append("A-Life: L2 · фракция %s · отряд %s · занятие: %s" % [
+			str(npc.get("faction_id", "—")),
+			str(npc.get("squad_id", "")) if not str(npc.get("squad_id", "")).is_empty() else "—",
+			str(npc.get("activity_label", "—")),
+		])
+		if not str(npc.get("smart_object_id", "")).is_empty():
+			lines.append("Smart object: %s" % str(npc.get("smart_object_id", "")))
+		if bool(npc.get("in_combat", false)):
+			lines.append("Участвует в активном бою (сторона — по матрице отношений).")
+		if not record.is_empty():
+			lines.append("Запись A-Life: %s · HP %d/%d" % [str(record.get("lod", "L2")), int(record.get("hp", 0)), int(record.get("max_hp", 0))])
 		return "\n".join(lines)
 	if props.has(_selected_id):
 		var prop: Dictionary = props[_selected_id] as Dictionary
@@ -672,8 +745,19 @@ func _refresh_sim_tab(info: Dictionary, gm: Dictionary) -> void:
 	if _pause_check.button_pressed != paused:
 		_pause_check.set_pressed_no_signal(paused)
 	var encounter_snap: Dictionary = NetSession.latest_encounter
-	_sim_status_label.text = "Симуляция мира: %s.\nБой: %s.\nПауза Мастера замораживает движение героев, патрули NPC и таймер боя; ручное ведение вселённого NPC работает и на паузе." % [
-		"ПАУЗА (Мастер)" if paused else "идёт", _encounter_summary()
+	var alife: Dictionary = info.get("alife", {}) as Dictionary
+	var alife_clock: Dictionary = alife.get("clock", {}) as Dictionary
+	var alife_counts: Dictionary = alife.get("counts", {}) as Dictionary
+	var alife_scheduler: Dictionary = alife.get("scheduler", {}) as Dictionary
+	var alife_budgets: Dictionary = alife_scheduler.get("budgets", {}) as Dictionary
+	_sim_status_label.text = "Симуляция мира: %s.\nA-Life: %s · регион %s · NPC L2 %d / L1 %d · отрядов L1 %d · занято smart objects %d/%d.\nБюджет тика: L2-акторов %d, L1-токенов %d, переходов %d, планов пути %d · шагов L2 %d, L1 %d, переходов %d.\nБой: %s.\nПауза Мастера замораживает часы, героев, патрули и таймер боя; ручное ведение вселённого NPC работает и на паузе." % [
+		"ПАУЗА (Мастер)" if paused else "идёт", str(alife_clock.get("full_text", "—")), str(alife.get("region_name", "—")),
+		int(alife_counts.get("l2", 0)), int(alife_counts.get("l1", 0)), int(alife_counts.get("squads", 0)),
+		int(alife_counts.get("claimed_objects", 0)), int(alife_counts.get("objects", 0)),
+		int(alife_budgets.get("l2_actors", 0)), int(alife_budgets.get("l1_tokens", 0)),
+		int(alife_budgets.get("transitions", 0)), int(alife_budgets.get("path_plans", 0)),
+		int(alife_scheduler.get("l2_actor_steps_total", 0)), int(alife_scheduler.get("l1_token_steps_total", 0)),
+		int(alife_scheduler.get("transitions", 0)), _encounter_summary(),
 	]
 	var possessed: String = str(info.get("possessed", ""))
 	var npcs: Dictionary = info.get("npcs", {}) as Dictionary
@@ -740,11 +824,20 @@ func _on_possess_pressed() -> void:
 
 
 func _on_remove_pressed() -> void:
-	if _selected_id.is_empty():
+	if _selected_id.is_empty() or _selected_id.begins_with("token:") or _selected_id.begins_with("hero:"):
 		return
-	NetSession.gm_command("remove_entity", {"id": _selected_id})
+	var target_id: String = _selected_id.trim_prefix("alife:") if _selected_id.begins_with("alife:") else _selected_id
+	NetSession.gm_command("remove_entity", {"id": target_id})
 	_selected_id = ""
 	_schedule_refresh()
+
+
+func _on_save_world_pressed() -> void:
+	NetSession.gm_command("save_world", {"slot": "quick"})
+
+
+func _on_load_world_pressed() -> void:
+	NetSession.gm_command("load_world", {"slot": "quick"})
 
 
 func _on_spawn_prop_pressed() -> void:

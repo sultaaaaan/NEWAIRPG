@@ -1,0 +1,25 @@
+[gd_resource type="Resource" script_class="NpcData" load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://src/world/npc_data.gd" id="1_npc"]
+
+[resource]
+script = ExtResource("1_npc")
+id = "npc_hunter"
+display_name = "Охотник"
+description = "Следопыт из отряда стражи. Днём обходит северо-западный угол, ночью отдыхает; при нападении гоблинов встанет на сторону героев."
+hd = 1
+hp = 5
+armor_class = 12
+attack_bonus = 1
+damage_sides = 6
+morale = 7
+move_speed = 2.8
+color = Color(0.38, 0.62, 0.42, 1)
+spawn_cell = Vector2i(-8, 6)
+patrol_cells = Array[Vector2i]([Vector2i(-8, 6), Vector2i(-6, 6)])
+tags = Array[String](["hunter", "guard", "crossroads"])
+faction_id = "crossroads_guard"
+squad_id = "guard_patrol"
+schedule = Array[Dictionary]([{ "start": 360, "end": 1200, "activity": "patrol", "object_kind": "", "label": "Обход северо-западного угла" }, { "start": 1200, "end": 360, "activity": "object", "object_kind": "bed", "label": "Отдых охотника" }])
+reputation = {}
+personal_relations = {}
