@@ -97,6 +97,62 @@ func step(delta: float) -> void:
 		HeroMotion.step(state, input_direction, delta)
 
 
+## --- M1.7: сохранение/восстановление позиций героев ---
+
+## JSON-совместимое состояние: позиция и поворот каждого героя (скорость/ввод не сохраняются).
+func export_state() -> Dictionary:
+	var heroes_out: Array = []
+	for peer_key: Variant in _heroes.keys():
+		var peer_id: int = int(peer_key)
+		var hero: Dictionary = _heroes[peer_id] as Dictionary
+		var state: HeroMotionState = hero["state"] as HeroMotionState
+		heroes_out.append({
+			"peer_id": peer_id,
+			"position": [state.position.x, state.position.y, state.position.z],
+			"yaw": state.yaw,
+		})
+	return {"heroes": heroes_out}
+
+
+## Восстановить позиции для текущих игроков: сохранённые — на месте из сейва,
+## остальные — на стартовой точке своего слота. Ввод/скорость/ack сбрасываются:
+## клиент после загрузки продолжает слать ввод с текущим seq, и он должен приниматься.
+func import_state(data: Dictionary, participants: Array) -> void:
+	_heroes.clear()
+	_tick = 0
+	var saved_by_peer: Dictionary = {}
+	var raw_heroes: Variant = data.get("heroes", [])
+	if raw_heroes is Array:
+		for entry_variant: Variant in raw_heroes as Array:
+			if not (entry_variant is Dictionary):
+				continue
+			var entry: Dictionary = entry_variant as Dictionary
+			saved_by_peer[int(entry.get("peer_id", 0))] = entry
+	for participant_variant: Variant in participants:
+		var participant: Dictionary = participant_variant as Dictionary
+		if str(participant.get("role", "")) != SessionService.ROLE_PLAYER:
+			continue
+		var peer_id: int = int(participant.get("peer_id", 0))
+		if peer_id <= 0:
+			continue
+		var slot: int = int(participant.get("slot", 1))
+		var state: HeroMotionState = HeroSpawnLayout.initial_state(slot)
+		if saved_by_peer.has(peer_id):
+			var entry: Dictionary = saved_by_peer[peer_id] as Dictionary
+			var pos_value: Variant = entry.get("position", null)
+			if pos_value is Array and (pos_value as Array).size() >= 3:
+				var arr: Array = pos_value as Array
+				state.position = Vector3(float(arr[0]), 0.0, float(arr[2]))
+				state.position.x = clampf(state.position.x, -HeroMotion.BOUNDS_HALF_EXTENT, HeroMotion.BOUNDS_HALF_EXTENT)
+				state.position.z = clampf(state.position.z, -HeroMotion.BOUNDS_HALF_EXTENT, HeroMotion.BOUNDS_HALF_EXTENT)
+			state.yaw = float(entry.get("yaw", state.yaw))
+		_heroes[peer_id] = {
+			"state": state,
+			"input": Vector3.ZERO,
+			"last_seq": 0,
+		}
+
+
 func build_snapshot() -> Dictionary:
 	var heroes_out: Dictionary = {}
 	for peer_key: Variant in _heroes.keys():

@@ -25,6 +25,10 @@ var paused: bool = false
 var gm_log: Array[Dictionary] = []
 var last_reaction: Dictionary = {}
 var last_result: String = ""
+## M1.7: полное сохранение/загрузка среза (герои, позиции, бой, A-Life) — колбэки NetSession.
+## Сигнатура: (slot: String) -> Dictionary {ok, error}. Если не заданы — остаётся A-Life-фолбэк M1.6.
+var save_callback: Callable = Callable()
+var load_callback: Callable = Callable()
 
 var _log_seq: int = 0
 
@@ -244,11 +248,18 @@ func _do_remove_entity(payload: Dictionary) -> Dictionary:
 func _do_save_world(payload: Dictionary, encounter: Encounter) -> Dictionary:
 	if alife == null:
 		return _fail("A-Life недоступен")
+	var slot: String = str(payload.get("slot", "quick")).strip_edges()
+	if save_callback.is_valid():
+		# M1.7: полный срез (герои, инвентари, позиции, бой/пауза, A-Life, объекты) — в том числе в бою.
+		var result_variant: Variant = save_callback.call(slot)
+		var callback_error: String = _callback_error(result_variant)
+		if not callback_error.is_empty():
+			return _fail(callback_error)
+		_log("Мастер сохранил мир в слот «%s»." % slot)
+		return _ok("")
 	if encounter != null and encounter.is_active():
 		return _fail("Нельзя сохранить мир во время активного боя")
-	var slot: String = str(payload.get("slot", "quick")).strip_edges()
-	var path: String = AlifeSimulation.slot_path(slot)
-	var error: String = alife.save_to_file(path)
+	var error: String = alife.save_to_file(AlifeSimulation.slot_path(slot))
 	if not error.is_empty():
 		return _fail(error)
 	_log("Мастер сохранил мир в слот «%s»." % slot)
@@ -258,18 +269,70 @@ func _do_save_world(payload: Dictionary, encounter: Encounter) -> Dictionary:
 func _do_load_world(payload: Dictionary, encounter: Encounter) -> Dictionary:
 	if alife == null:
 		return _fail("A-Life недоступен")
+	var slot: String = str(payload.get("slot", "quick")).strip_edges()
+	if load_callback.is_valid():
+		# M1.7: полный срез; загрузка заменяет ростер/позиции/бой/A-Life и снимает вселение.
+		var result_variant: Variant = load_callback.call(slot)
+		var callback_error: String = _callback_error(result_variant)
+		if not callback_error.is_empty():
+			return _fail(callback_error)
+		_log("Мастер загрузил мир из слота «%s»." % slot)
+		return _ok("")
 	if encounter != null and encounter.is_active():
 		return _fail("Нельзя загрузить мир во время активного боя")
 	# Загрузка снимает вселение (записи NPC заменяются).
 	if registry != null:
 		registry.release_npc()
-	var slot: String = str(payload.get("slot", "quick")).strip_edges()
-	var path: String = AlifeSimulation.slot_path(slot)
-	var error: String = alife.load_from_file(path)
+	var error: String = alife.load_from_file(AlifeSimulation.slot_path(slot))
 	if not error.is_empty():
 		return _fail(error)
 	_log("Мастер загрузил мир из слота «%s»." % slot)
 	return _ok("")
+
+
+static func _callback_error(result_variant: Variant) -> String:
+	if result_variant is Dictionary:
+		var result: Dictionary = result_variant as Dictionary
+		if not bool(result.get("ok", false)):
+			return str(result.get("error", "Операция сохранения/загрузки отклонена"))
+		return ""
+	if result_variant is String:
+		return result_variant as String
+	if result_variant == null:
+		return ""
+	return str(result_variant)
+
+
+## --- M1.7: сохранение/восстановление состояния Мастера (пауза, журналы, реакция) ---
+
+func export_state() -> Dictionary:
+	return {
+		"paused": paused,
+		"gm_log": gm_log.duplicate(true),
+		"last_reaction": last_reaction.duplicate(true),
+		"last_result": last_result,
+		"log_seq": _log_seq,
+	}
+
+
+## Восстановить паузу/журналы Мастера. Вселение не сохраняется и снимается загрузкой.
+func import_state(data: Dictionary) -> void:
+	paused = bool(data.get("paused", false))
+	gm_log.clear()
+	var max_seq: int = 0
+	var raw_log: Variant = data.get("gm_log", [])
+	if raw_log is Array:
+		for entry_variant: Variant in raw_log as Array:
+			if not (entry_variant is Dictionary):
+				continue
+			var entry: Dictionary = entry_variant as Dictionary
+			var seq: int = int(entry.get("seq", 0))
+			max_seq = maxi(max_seq, seq)
+			gm_log.append({"seq": seq, "text": str(entry.get("text", ""))})
+	_log_seq = maxi(int(data.get("log_seq", 0)), max_seq)
+	var raw_reaction: Variant = data.get("last_reaction", {})
+	last_reaction = (raw_reaction as Dictionary).duplicate(true) if raw_reaction is Dictionary else {}
+	last_result = str(data.get("last_result", ""))
 
 
 # --- Арбитраж Knave ---

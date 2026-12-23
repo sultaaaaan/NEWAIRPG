@@ -46,6 +46,7 @@ func _run() -> void:
 	_test_combat_suite()
 	_test_gm_suite()
 	_test_alife_suite()
+	_test_save_suite()
 	_test_project_settings()
 	_test_event_bus_and_app()
 	_test_session_service()
@@ -53,6 +54,7 @@ func _run() -> void:
 	_test_motion_reconciliation()
 	await _test_net_session_local()
 	await _test_net_session_combat()
+	await _test_slice_save_load_session()
 	await _test_camera_rig()
 	_report_and_quit()
 
@@ -77,6 +79,14 @@ func _test_gm_suite() -> void:
 ## L2↔L1, сейв/загрузка, матрица отношений и NPC в бою — в AlifeSmokeTest.
 func _test_alife_suite() -> void:
 	var suite: AlifeSmokeTest = AlifeSmokeTest.new()
+	var result: Dictionary = suite.run_all()
+	_checks += int(result.get("checks", 0))
+	_failures += int(result.get("failures", 0))
+
+
+## Юнит-тесты полного сохранения/загрузки среза (M1.7) — в SaveSmokeTest.
+func _test_save_suite() -> void:
+	var suite: SaveSmokeTest = SaveSmokeTest.new()
 	var result: Dictionary = suite.run_all()
 	_checks += int(result.get("checks", 0))
 	_failures += int(result.get("failures", 0))
@@ -1583,9 +1593,13 @@ func _test_net_session_combat() -> void:
 		snap = NetSession.latest_encounter
 		var next_id: String = str(snap.get("active_combatant_id", ""))
 		var next_c: Dictionary = (snap.get("combatants", {}) as Dictionary).get(next_id, {}) as Dictionary
-		_check(next_id != "hero:1", "после конца хода героя ход перешёл другому участнику")
+		var new_round_started: bool = next_id == "hero:1" and int(snap.get("round", 0)) > round_before_end
+		# Если герой был последним в порядке инициативы, после конца хода сразу начинается новый раунд
+		# и герой может снова ходить первым (броски d6 случайны) — это тоже корректный переход хода.
+		_check(next_id != "hero:1" or new_round_started, "после конца хода героя ход перешёл другому участнику (или начался новый раунд)")
 		_check(
-			str(snap.get("active_side", "")) == "enemies" or str(next_c.get("kind", "")) == "npc",
+			new_round_started
+			or str(snap.get("active_side", "")) == "enemies" or str(next_c.get("kind", "")) == "npc",
 			"следующий участник — противник или втянутый в ауру NPC (M1.6)"
 		)
 		_check(await _wait_net_hero_turn(), "после ходов противников/союзников очередь снова дошла до героя")
@@ -1700,6 +1714,180 @@ func _test_net_session_combat() -> void:
 			_check((trig_world.get("p", Vector3.ZERO) as Vector3).is_equal_approx(GridMetrics.cell_center(trig_cell)), "при автостарте герой переставлен в центр боевой клетки")
 		NetSession.leave_session("тест триггера завершён")
 		_check_eq(NetSession.mode, NetSession.Mode.NONE, "тест триггера: после выхода режим NONE")
+
+
+## M1.7: живой полный цикл save/load через NetSession (хост-игрок, без ENet-клиентов):
+## сохранение вне боя и в активном бою → загрузка в новой сессии → бой, герой, инвентарь, позиция,
+## A-Life и пауза восстановлены; загрузка небоевого среза посреди боя снимает бой; пауза сохраняется.
+func _test_slice_save_load_session() -> void:
+	_check_eq(NetSession.mode, NetSession.Mode.NONE, "тест save/load стартует offline")
+	var slot_combat: String = "smoke_m1_7"
+	var slot_out: String = "smoke_m1_7_out"
+	var slot_paused: String = "smoke_m1_7_paused"
+	var all_slots: Array[String] = [slot_combat, slot_out, slot_paused]
+	for slot_name: String in all_slots:
+		var old_path: String = SliceSave.slot_path(slot_name)
+		if FileAccess.file_exists(old_path):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(old_path))
+
+	# --- Сессия A: герой, движение, сохранение вне боя, бой, сохранение в бою.
+	var host_error: Error = NetSession.host_session("Хранитель", &"player", 0)
+	_check_eq(host_error, OK, "save/load: listen-сервер сессии A поднят")
+	if host_error != OK:
+		return
+	NetSession.start_session()
+	NetSession.select_hero_weapon("heavy_weapon")
+	_discard_net_draft_until_fits()
+	NetSession.confirm_hero()
+	var roster_a: HeroRoster = NetSession.get("_hero_roster") as HeroRoster
+	var hero_a: KnaveHero = roster_a.get_hero(1)
+	_check(hero_a != null, "save/load: герой сессии A создан")
+	if hero_a == null:
+		NetSession.leave_session("тест save/load: нет героя")
+		return
+	hero_a.max_hp = 60
+	hero_a.hp = 60
+	# Двигаем героя вправо, чтобы позиция отличалась от точки спавна.
+	for frame_index: int in range(1, 31):
+		NetSession.send_move_input(frame_index, Vector3(1.0, 0.0, 0.0))
+		await get_tree().physics_frame
+	var pos_before_combat: Vector3 = ((NetSession.latest_world_snapshot.get("heroes", {}) as Dictionary).get(1, {}) as Dictionary).get("p", Vector3.ZERO) as Vector3
+	_check(pos_before_combat.distance_to(HeroSpawnLayout.initial_state(1).position) > 0.25, "save/load: герой сдвинулся из точки спавна")
+	var alife_a: AlifeSimulation = NetSession.get("_alife") as AlifeSimulation
+	var alife_clock_before: String = alife_a.clock.full_text()
+	var alife_records_before: int = int((alife_a.get_snapshot()["counts"] as Dictionary).get("records", 0))
+	# Сохранение вне боя (герой, позиция, A-Life, без боя).
+	_check_eq(NetSession.save_game(slot_out), "", "save/load: сохранение вне боя без ошибки")
+	_check(FileAccess.file_exists(SliceSave.slot_path(slot_out)), "save/load: файл небоевого сохранения создан")
+	# Принудительный бой, ждём ход героя, меняем экипировку и тратим действие.
+	_check(NetSession.start_encounter("goblin_patrol"), "save/load: бой начат")
+	var encounter_a: Encounter = NetSession.get("_encounter") as Encounter
+	if encounter_a != null:
+		encounter_a.set_pacing_scale(0.05)
+	_check(await _wait_net_hero_turn(), "save/load: очередь хода дошла до героя")
+	if str(NetSession.latest_encounter.get("status", "")) != "active":
+		_check(false, "save/load: бой активен на ходу героя")
+		NetSession.leave_session("тест save/load прерван")
+		return
+	var hero_view_before: Dictionary = (NetSession.latest_hero_roster["heroes"] as Dictionary)[1] as Dictionary
+	var weapon_uid: int = _hero_item_uid_by_item(hero_view_before, "heavy_weapon")
+	_check(weapon_uid > 0, "save/load: у героя есть тяжёлое оружие")
+	NetSession.hero_item_action("stow", weapon_uid)
+	NetSession.combat_second_move()
+	var roster_at_save: Dictionary = NetSession.latest_hero_roster.duplicate(true)
+	var encounter_at_save: Dictionary = NetSession.latest_encounter.duplicate(true)
+	var hero_combat_before: Dictionary = (encounter_at_save["combatants"] as Dictionary)["hero:1"] as Dictionary
+	_check_eq(bool(hero_combat_before.get("action_used", false)), true, "save/load: перед сохранением действие потрачено")
+	_check_eq(bool((hero_combat_before.get("weapon", {}) as Dictionary).get("armed", true)), false, "save/load: перед сохранением оружие убрано")
+	_check_eq(NetSession.save_game(slot_combat), "", "save/load: сохранение во время активного боя без ошибки")
+	_check(FileAccess.file_exists(SliceSave.slot_path(slot_combat)), "save/load: файл боевого сохранения создан")
+	# Порти́м живое состояние после сохранения (конец хода, ходы противников) — загрузка должна это откатить.
+	NetSession.combat_end_turn()
+	for _frame: int in range(20):
+		await get_tree().physics_frame
+	NetSession.leave_session("тест save/load: сессия A завершена")
+	_check_eq(NetSession.mode, NetSession.Mode.NONE, "save/load: сессия A закрыта")
+
+	# --- Сессия B (новая): до загрузки — свежий черновик без героя и без боя.
+	host_error = NetSession.host_session("Хранитель", &"player", 0)
+	_check_eq(host_error, OK, "save/load: listen-сервер сессии B поднят")
+	if host_error != OK:
+		return
+	NetSession.start_session()
+	_check(not (NetSession.latest_hero_roster.get("heroes", {}) as Dictionary).has(1), "save/load: в новой сессии героя ещё нет")
+	_check(not NetSession.is_in_combat(), "save/load: в новой сессии боя нет")
+	# Загрузка боевого сохранения.
+	_check_eq(NetSession.load_game(slot_combat), "", "save/load: загрузка боевого сохранения в новой сессии без ошибки")
+	_check(NetSession.is_in_combat(), "save/load: после загрузки бой снова активен")
+	_check(not NetSession.is_paused_by_gm(), "save/load: пауза Мастера не установлена (сохранено без паузы)")
+	var enc_after: Dictionary = NetSession.latest_encounter
+	_check_eq(str(enc_after.get("status", "")), "active", "save/load: статус загруженного боя — active")
+	_check_eq(int(enc_after.get("round", 0)), int(encounter_at_save.get("round", 0)), "save/load: раунд боя восстановлен")
+	_check_eq(str(enc_after.get("active_combatant_id", "")), str(encounter_at_save.get("active_combatant_id", "")), "save/load: активный боец восстановлен")
+	_check_eq(enc_after.get("turn_order", []), encounter_at_save.get("turn_order", []), "save/load: очередь ходов восстановлена")
+	_check_eq((enc_after.get("combatants", {}) as Dictionary).size(), (encounter_at_save.get("combatants", {}) as Dictionary).size(), "save/load: число участников боя совпадает")
+	for key: String in ["hp", "cell", "movement_left", "action_used", "finished", "asleep", "prone", "disarmed", "hasted", "ward_bonus", "armor_class"]:
+		_check_eq(hero_combat_before.get(key), ((enc_after["combatants"] as Dictionary)["hero:1"] as Dictionary).get(key), "save/load: у героя-бойца восстановлено поле %s" % key)
+	_check_eq(((enc_after["combatants"] as Dictionary)["hero:1"] as Dictionary).get("weapon"), hero_combat_before.get("weapon"), "save/load: профиль оружия героя-бойца восстановлен")
+	_check_eq((enc_after.get("log", []) as Array).size(), (encounter_at_save.get("log", []) as Array).size(), "save/load: журнал боя восстановлен по размеру")
+	if not (encounter_at_save.get("log", []) as Array).is_empty():
+		_check_eq(((enc_after.get("log", []) as Array).back() as Dictionary).get("text", ""), ((encounter_at_save.get("log", []) as Array).back() as Dictionary).get("text", ""), "save/load: последняя запись журнала боя совпадает")
+	_check_eq((enc_after.get("rolls", []) as Array).size(), (encounter_at_save.get("rolls", []) as Array).size(), "save/load: журнал бросков боя восстановлен")
+	# Герой и инвентарь.
+	var hero_after_load: Dictionary = (NetSession.latest_hero_roster.get("heroes", {}) as Dictionary).get(1, {}) as Dictionary
+	_check(not hero_after_load.is_empty(), "save/load: герой восстановлен из боевого сохранения")
+	var hero_before_dict: Dictionary = (roster_at_save["heroes"] as Dictionary)[1] as Dictionary
+	if not hero_after_load.is_empty():
+		_check_eq(int(hero_after_load.get("hp", 0)), int(hero_before_dict.get("hp", 0)), "save/load: HP героя восстановлен")
+		_check_eq(int(hero_after_load.get("max_hp", 0)), 60, "save/load: максимум HP героя восстановлен")
+		_check_eq(hero_after_load.get("inventory", {}), hero_before_dict.get("inventory", {}), "save/load: инвентарь и экипировка героя восстановлены")
+		_check_eq(int(hero_after_load.get("armor_class", 0)), int(hero_before_dict.get("armor_class", 0)), "save/load: защита брони героя восстановлена")
+		_check_eq(hero_after_load.get("abilities", {}), hero_before_dict.get("abilities", {}), "save/load: характеристики героя восстановлены")
+	# Позиция героя в мире = центр его боевой клетки.
+	var hero_world_after: Dictionary = (NetSession.latest_world_snapshot.get("heroes", {}) as Dictionary).get(1, {}) as Dictionary
+	var combat_cell: Vector2i = ((enc_after["combatants"] as Dictionary)["hero:1"] as Dictionary).get("cell", Vector2i.ZERO) as Vector2i
+	_check((hero_world_after.get("p", Vector3.ONE) as Vector3).is_equal_approx(GridMetrics.cell_center(combat_cell)), "save/load: герой в мире стоит в центре своей боевой клетки")
+	# A-Life и метаданные сессии.
+	var alife_after: AlifeSimulation = NetSession.get("_alife") as AlifeSimulation
+	_check_eq(alife_after.clock.full_text(), alife_clock_before, "save/load: игровые часы A-Life восстановлены")
+	_check_eq(int((alife_after.get_snapshot()["counts"] as Dictionary).get("records", 0)), alife_records_before, "save/load: число записей NPC в A-Life восстановлено")
+	_check_eq(str(alife_after.region.id), "crossroads", "save/load: регион A-Life восстановлен")
+	# Бой после загрузки продолжается: ждём ход героя и завершаем его.
+	_check(await _wait_net_hero_turn(), "save/load: после загрузки бой доходит до хода героя")
+	var before_end: Dictionary = NetSession.latest_encounter
+	var before_round: int = int(before_end.get("round", 0))
+	NetSession.combat_end_turn()
+	var after_end: Dictionary = NetSession.latest_encounter
+	var ended_active: String = str(after_end.get("active_combatant_id", ""))
+	_check(ended_active != "hero:1" or int(after_end.get("round", 0)) > before_round, "save/load: после загрузки ход героя завершается и очередь идёт дальше")
+	# Загрузка небоевого среза посреди активного боя: бой снимается, герой — на сохранённой позиции.
+	_check_eq(NetSession.load_game(slot_out), "", "save/load: загрузка небоевого сохранения посреди боя без ошибки")
+	_check(not NetSession.is_in_combat(), "save/load: после загрузки небоевого среза бой снят")
+	_check_eq(NetSession.latest_encounter, {}, "save/load: снапшот боя очищен пустым снапшотом")
+	var hero_out_view: Dictionary = (NetSession.latest_hero_roster.get("heroes", {}) as Dictionary).get(1, {}) as Dictionary
+	_check(not hero_out_view.is_empty(), "save/load: герой восстановлен из небоевого сохранения")
+	_check_eq(int(hero_out_view.get("hp", 0)), 60, "save/load: HP героя из небоевого сохранения")
+	_check_eq(((hero_out_view.get("inventory", {}) as Dictionary).get("held_uids", []) as Array).size() > 0, true, "save/load: оружие снова в руках (небоевой срез)")
+	var hero_world_out: Dictionary = (NetSession.latest_world_snapshot.get("heroes", {}) as Dictionary).get(1, {}) as Dictionary
+	var pos_out_loaded: Vector3 = hero_world_out.get("p", Vector3.ZERO) as Vector3
+	_check(pos_out_loaded.distance_to(pos_before_combat) < 0.05, "save/load: позиция героя из небоевого сохранения восстановлена")
+	var alife_out: AlifeSimulation = NetSession.get("_alife") as AlifeSimulation
+	_check_eq(alife_out.clock.full_text(), alife_clock_before, "save/load: часы A-Life из небоевого сохранения")
+	# Герой снова ходит в реальном времени после загрузки небоевого среза.
+	for frame_index: int in range(1, 31):
+		NetSession.send_move_input(frame_index, Vector3(0.0, 0.0, 1.0))
+		await get_tree().physics_frame
+	var hero_world_moved: Dictionary = (NetSession.latest_world_snapshot.get("heroes", {}) as Dictionary).get(1, {}) as Dictionary
+	var pos_moved: Vector3 = hero_world_moved.get("p", Vector3.ZERO) as Vector3
+	_check(pos_moved.distance_to(pos_out_loaded) > 0.2, "save/load: после загрузки небоевого среза герой снова двигается")
+	# --- Пауза Мастера сохраняется и восстанавливается.
+	var gm_b: GmService = NetSession.get("_gm") as GmService
+	gm_b.paused = true
+	_check_eq(NetSession.save_game(slot_paused), "", "save/load: сохранение с паузой Мастера без ошибки")
+	NetSession.leave_session("тест save/load: сессия B завершена")
+	host_error = NetSession.host_session("Хранитель", &"player", 0)
+	_check_eq(host_error, OK, "save/load: listen-сервер сессии C поднят")
+	if host_error == OK:
+		NetSession.start_session()
+		_check(not NetSession.is_paused_by_gm(), "save/load: в сессии C паузы нет до загрузки")
+		_check_eq(NetSession.load_game(slot_paused), "", "save/load: загрузка сохранения с паузой без ошибки")
+		_check(NetSession.is_paused_by_gm(), "save/load: пауза Мастера восстановлена")
+		var gm_c: GmService = NetSession.get("_gm") as GmService
+		_check(gm_c != null and gm_c.paused, "save/load: серверная пауза Мастера активна")
+		NetSession.leave_session("тест save/load завершён")
+		_check_eq(NetSession.mode, NetSession.Mode.NONE, "save/load: после теста режим NONE")
+	# Ошибки загрузки через NetSession: отсутствующий слот не меняет состояние.
+	host_error = NetSession.host_session("Хранитель", &"player", 0)
+	if host_error == OK:
+		NetSession.start_session()
+		var missing_error: String = NetSession.load_game("smoke_m1_7_no_such_slot")
+		_check(not missing_error.is_empty(), "save/load: загрузка отсутствующего слота — ошибка")
+		_check(not (NetSession.latest_hero_roster.get("heroes", {}) as Dictionary).has(1), "save/load: после ошибки загрузки состояние сессии не изменилось")
+		NetSession.leave_session("тест save/load завершён")
+	for slot_name: String in all_slots:
+		var path: String = SliceSave.slot_path(slot_name)
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
 
 
 ## Дождаться очереди хода героя hero:1 в бою NetSession (или конца боя): ходы противников идут в реальном времени.

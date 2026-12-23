@@ -172,6 +172,71 @@ func get_over_capacity() -> int:
 	return maxi(0, get_required_slots() - get_capacity_slots())
 
 
+## --- M1.7: сохранение/восстановление черновика (JSON-совместимо) ---
+
+func export_state() -> Dictionary:
+	var discarded_out: Array = []
+	discarded_out.assign(discarded_gear_keys)
+	return {
+		"peer_id": peer_id,
+		"slot": slot,
+		"display_name": display_name,
+		"ability_rolls": ability_rolls.duplicate(true),
+		"abilities": abilities.duplicate(true),
+		"hp_roll": hp_roll,
+		"swapped": swapped,
+		"swap_first": swap_first,
+		"swap_second": swap_second,
+		"gear_rolls": gear_rolls.duplicate(true),
+		"discarded_gear_keys": discarded_out,
+		"weapon_item_id": weapon_item_id,
+	}
+
+
+static func import_state(data: Dictionary) -> HeroCreationDraft:
+	var draft: HeroCreationDraft = HeroCreationDraft.new()
+	draft.peer_id = int(data.get("peer_id", 0))
+	draft.slot = int(data.get("slot", 0))
+	draft.display_name = str(data.get("display_name", ""))
+	draft.ability_rolls = {}
+	var raw_rolls: Variant = data.get("ability_rolls", {})
+	if raw_rolls is Dictionary:
+		for key: String in KnaveRules.ABILITY_ORDER:
+			var raw_roll: Variant = (raw_rolls as Dictionary).get(key, [])
+			var rolls: Array[int] = []
+			if raw_roll is Array:
+				for die_variant: Variant in raw_roll as Array:
+					rolls.append(int(die_variant))
+			draft.ability_rolls[key] = rolls
+	var raw_abilities: Variant = data.get("abilities", {})
+	for key: String in KnaveRules.ABILITY_ORDER:
+		var entry: Dictionary = {}
+		if raw_abilities is Dictionary and (raw_abilities as Dictionary).get(key, null) is Dictionary:
+			entry = (raw_abilities as Dictionary)[key] as Dictionary
+		var bonus: int = int(entry.get("bonus", 0))
+		draft.abilities[key] = {
+			"bonus": bonus,
+			"defense": int(entry.get("defense", KnaveRules.defense_from_bonus(bonus))),
+		}
+	draft.hp_roll = maxi(1, int(data.get("hp_roll", 1)))
+	draft.swapped = bool(data.get("swapped", false))
+	draft.swap_first = str(data.get("swap_first", ""))
+	draft.swap_second = str(data.get("swap_second", ""))
+	draft.gear_rolls = {}
+	var raw_gear: Variant = data.get("gear_rolls", {})
+	if raw_gear is Dictionary:
+		draft.gear_rolls = (raw_gear as Dictionary).duplicate(true)
+	draft.discarded_gear_keys = []
+	var raw_discarded: Variant = data.get("discarded_gear_keys", [])
+	if raw_discarded is Array:
+		for key_variant: Variant in raw_discarded as Array:
+			var key_text: String = str(key_variant)
+			if not key_text.is_empty() and not draft.discarded_gear_keys.has(key_text):
+				draft.discarded_gear_keys.append(key_text)
+	draft.weapon_item_id = str(data.get("weapon_item_id", ""))
+	return draft
+
+
 func to_dict() -> Dictionary:
 	var rolls_out: Dictionary = {}
 	for key: String in KnaveRules.ABILITY_ORDER:

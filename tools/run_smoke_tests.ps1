@@ -13,5 +13,5 @@ if (-not (Test-Path -LiteralPath $GodotBin)) {
 }
 
 $projectRoot = Split-Path -Parent $PSScriptRoot
-& $GodotBin --headless --path $projectRoot --quit-after 600 res://tests/smoke_test.tscn
+& $GodotBin --headless --path $projectRoot --quit-after 4000 res://tests/smoke_test.tscn
 exit $LASTEXITCODE

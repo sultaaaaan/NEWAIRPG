@@ -380,7 +380,7 @@ func _build_simulation_tab() -> Control:
 	column.add_child(_release_button)
 
 	column.add_child(HSeparator.new())
-	column.add_child(_make_label("A-Life (M1.6): сохранение и загрузка среза мира", 13, COLOR_TITLE))
+	column.add_child(_make_label("Сохранение и загрузка среза (M1.7)", 13, COLOR_TITLE))
 	var save_row: HBoxContainer = HBoxContainer.new()
 	save_row.add_theme_constant_override("separation", 6)
 	column.add_child(save_row)
@@ -388,7 +388,7 @@ func _build_simulation_tab() -> Control:
 	save_row.add_child(save_button)
 	var load_button: Button = _make_button("Загрузить мир", _on_load_world_pressed)
 	save_row.add_child(load_button)
-	column.add_child(_make_wrapped("Слот «quick» (user://saves/quick.json): часы, L1/L2-записи NPC, отряды-токены, smart objects, объекты Мастера. Во время активного боя сохранение и загрузка недоступны.", 11, COLOR_MUTED))
+	column.add_child(_make_wrapped("Слот «quick» (user://saves/quick.json): герои и инвентари, ростер, позиции, активный бой и пауза, A-Life-срез (часы, L1/L2-записи NPC, отряды-токены, smart objects) и объекты Мастера. Сохранение и загрузка доступны и во время боя; загрузка применяется к текущим участникам сессии и снимает вселение.", 11, COLOR_MUTED))
 
 	column.add_child(HSeparator.new())
 	column.add_child(_make_label("Сообщение игрокам:", 13, COLOR_TITLE))

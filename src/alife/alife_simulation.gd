@@ -598,6 +598,31 @@ func on_npc_joined_combat(npc_id: String, team: String, side_info: Dictionary) -
 	])
 
 
+## M1.7: восстановить участие NPC в бою после загрузки сохранения (без дублирующего события).
+## Запись уже материализована AlifeSimulation.import_state; claim освобождается, HP/клетка/yaw
+## досинхронизируются из Encounter через sync_npc_in_combat.
+func restore_npc_in_combat(npc_id: String, team: String, side_info: Dictionary) -> void:
+	if not _records.has(npc_id):
+		return
+	var rec: Dictionary = _records[npc_id]
+	var npc: WorldNpc = registry.get_npc(npc_id) if registry != null else null
+	_release_claim(rec)
+	rec["in_combat"] = true
+	rec["combat_team"] = team
+	rec["combat_side"] = side_info.duplicate(true)
+	rec["schedule_key"] = ""
+	rec["smart_object_id"] = ""
+	if npc != null:
+		_sync_record_from_npc(rec, npc)
+		npc.in_combat = true
+		npc.velocity = Vector3.ZERO
+		npc.clear_path()
+		npc.smart_object_id = ""
+		npc.activity = "combat"
+		npc.activity_label = "В бою (%s)" % ("союзник героев" if team == Combatant.TEAM_HEROES else "сторона противников")
+		_sync_record_from_npc(rec, npc)
+
+
 ## Синхронизировать NPC-бойца с Encounter. active = true — бой идёт; active = false — бой завершён.
 func sync_npc_in_combat(npc_id: String, hp: int, cell: Vector2i, yaw: float, active: bool, alive: bool, fled: bool) -> void:
 	if not _records.has(npc_id):

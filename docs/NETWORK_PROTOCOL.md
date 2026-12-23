@@ -1,7 +1,7 @@
-# NETWORK_PROTOCOL — сессия, роли, движение, герои, бой и GM-консоль (M1.1–M1.5)
+# NETWORK_PROTOCOL — сессия, роли, движение, герои, бой, GM-консоль и сохранение среза (M1.1–M1.7)
 
-> Статус: реализовано и проверено (M1.1 — лобби/роли, M1.2 — сетевое движение, M1.3 — герои/инвентарь, M1.4 — бой v0, M1.5 — GM-консоль v0 и арбитраж Мастера). Транспорт — ENet, сервер авторитетен.
-> Код: `src/net/session_service.gd` (доменная логика лобби), `src/net/net_session.gd` (autoload `/root/NetSession`: транспорт, RPC, серверная симуляция движения, команды героев и боя, команды Мастера), `src/world/movement_simulation.gd`, `src/actors/hero_motion.gd`, `src/actors/local_hero_predictor.gd`, `src/rules/hero_roster.gd`, `src/rules/knave_hero_factory.gd`, `src/rules/knave_dice.gd`, `src/combat/encounter.gd`, `src/combat/combatant.gd`, `src/combat/combat_grid.gd`, `src/combat/arena_layout.gd`, `src/gm/gm_service.gd`, `src/world/world_entity_registry.gd`.
+> Статус: реализовано и проверено (M1.1 — лобби/роли, M1.2 — сетевое движение, M1.3 — герои/инвентарь, M1.4 — бой v0, M1.5 — GM-консоль v0 и арбитраж Мастера, M1.6 — A-Life seed v0, M1.7 — полное сохранение/загрузка состояния среза). Транспорт — ENet, сервер авторитетен.
+> Код: `src/net/session_service.gd` (доменная логика лобби), `src/net/net_session.gd` (autoload `/root/NetSession`: транспорт, RPC, серверная симуляция движения, команды героев и боя, команды Мастера, полное сохранение/загрузка среза), `src/world/movement_simulation.gd`, `src/actors/hero_motion.gd`, `src/actors/local_hero_predictor.gd`, `src/rules/hero_roster.gd`, `src/rules/knave_hero_factory.gd`, `src/rules/knave_dice.gd`, `src/combat/encounter.gd`, `src/combat/combatant.gd`, `src/combat/combat_grid.gd`, `src/combat/arena_layout.gd`, `src/gm/gm_service.gd`, `src/world/world_entity_registry.gd`, `src/save/slice_save.gd`.
 > UI: `scenes/main_menu.tscn`, `scenes/lobby.tscn`, `scenes/world.tscn` + `src/ui/hero/hero_panel.gd`, `src/ui/combat/combat_panel.gd`, `src/ui/gm/gm_console.gd`.
 
 ## 1. Модель
@@ -219,12 +219,13 @@ ENet создаётся с 4 каналами (`ENET_CHANNELS = 4`): канал 
 - M1.4 (бой v0): нет лечения/отдыха, нового героя после гибели, трупов/лута/последствий в мире, идеального оружия; журнал бросков боя приходит в составе снапшота боя (`rolls`, только последние 80 записей), отдельного RPC запроса журнала нет. Звука и анимаций боя нет.
 - M1.5 (GM-консоль v0): нет изменения HP/характеристик, добавления/удаления участников боя, выдачи предметов, форсирования хода/инициативы, ручных модификаторов к броскам, произвольных эффектов трюков сверх состояний prone/disarm/asleep; коллизий с объектами вне боя нет; принудительно начать встречу по-прежнему может только хост (`start_encounter`). A-Life-поведение NPC (расписания, smart objects, L0/L1/L2) реализовано в M1.6 (§13).
 - Аура боя (M1.5+): NPC в ауре втягиваются по матрице отношений (M1.6, §13.5): союзник/противник входит в очередь, нейтрал пугается и уходит по L2; выход из боя возможен только шагом в свой ход и только за край ауры (принудительного выхода/сдачи нет); толчок противника или героя за край ауры не выводит его из боя (выход — только собственным перемещением героя в свой ход); визуал ауры — одна плоскость-оверлей на всю арену (не более 24 источников-клеток в шейдере); клиент, вышедший за край ауры, ставится на клетку выхода, даже если она за пределами границ ходьбы исследования (|x|,|y| ≤ 8) — при следующем вводе герой подтягивается к границе.
-- M1.6 (A-Life seed v0): нет L0-экономики/экологии, директора событий, слухов, оффлайн-догона, второго региона, потребностей сверх расписаний/smart objects, лечения `downed`-NPC; сохраняется A-Life-срез и объекты Мастера, но не герои/инвентари/активный бой (полное сохранение — M1.7).
+- M1.6 (A-Life seed v0): нет L0-экономики/экологии, директора событий, слухов, оффлайн-догона, второго региона, потребностей сверх расписаний/smart objects, лечения `downed`-NPC. Полное сохранение героев/инвентарей/активного боя реализовано в M1.7 (§14).
+- M1.7 (полное сохранение/загрузка среза): нет загрузки в лобби/до старта сессии, сохранения состава участников/ролей и реконнекта, оффлайн-догона A-Life, нескольких слотов в UI (команды/методы принимают любой слот, кнопки используют `quick`), истории/отмены загрузок, сжатия/шифрования сейва.
 
 ## 10. Проверка
 
 ```powershell
-# 1. Юнит- и локальные smoke-тесты (2550 проверок: SessionService, NetSession, MovementSimulation,
+# 1. Юнит- и локальные smoke-тесты (2751 проверка: SessionService, NetSession, MovementSimulation,
 #    reconcile_prediction, камера, 8-way ввод, KnaveRules, KnaveDice, предметы, HeroInventory,
 #    создание героя, HeroRoster, геройские команды NetSession, бой v0: сетка/контент, Encounter,
 #    атака/крит/качество, трюки, заклинания, мораль, ИИ, таймер, триггер встречи через NetSession;
@@ -234,7 +235,9 @@ ENet создаётся с 4 каналами (`ENET_CHANNELS = 4`): канал 
 #    индивидуальная инициатива: сортировка и равенства, броски d6 каждым, переброска во 2-м раунде,
 #    тайминги хода противника в реальном времени — пауза/шаг/замах/удар/восстановление;
 #    A-Life seed v0: регион/фракции/отряды/smart objects, WorldClock, AlifeScheduler, расписания и claims,
-#    L2↔L1 с гистерезисом, L1-токены, сейв/загрузка, RelationshipMatrix, NPC в Encounter):
+#    L2↔L1 с гистерезисом, L1-токены, сейв/загрузка, RelationshipMatrix, NPC в Encounter;
+#    M1.7: полный round-trip ростера/героев/инвентарей/RNG/движения/Мастера/активного и завершённого
+#    боя через JSON, legacy-сейв M1.6, живой цикл save/load через NetSession в бою и вне боя):
 .\tools\run_smoke_tests.ps1
 
 # 2. Реальный ENet-тест в нескольких процессах: хост-Мастер + 4 игрока + отклонённый 5-й:
@@ -536,7 +539,7 @@ ENet создаётся с 4 каналами (`ENET_CHANNELS = 4`): канал 
 - `AlifeSimulation.export_state()/import_state()`, `save_to_file(path)`, `load_from_file(path)`, `slot_path(slot)` → `user://saves/<slot>.json`.
 - Сохраняются: версия 1, регион, seed, часы, следующий `npc`-id, фокус, все записи NPC (L1 и L2), токены отрядов, smart objects, объекты Мастера (`WorldEntityRegistry.export_props_state`), последние события. Claims не сохраняются напрямую — после загрузки L2-записи заново применяют расписание и бронируют объекты.
 - После загрузки L2-записи материализуются с теми же id/позицией/HP/патрулём, L1 остаются записями; счётчики id поднимаются выше существующих.
-- Команды Мастера: `save_world {slot}` / `load_world {slot}` (кнопки «Сохранить мир» / «Загрузить мир» во вкладке «Симуляция» `GmConsole`, слот `quick`). В активном бою обе команды отклоняются; `load_world` снимает вселение. После `load_world` сервер рассылает `world_snapshot`, `world_info` и `gm`-снапшот.
+- Команды Мастера: `save_world {slot}` / `load_world {slot}` (кнопки «Сохранить мир» / «Загрузить мир» во вкладке «Симуляция» `GmConsole`, слот `quick`). В M1.6 (и в автономном `GmService` без колбэков `NetSession`) в активном бою обе команды отклоняются; с M1.7 команды в сессии сохраняют/загружают полный срез и разрешены в бою — см. §14. `load_world` снимает вселение. После `load_world` сервер рассылает все снапшоты (см. §14.2).
 - Заспавненный Мастером NPC получает постоянную запись (`adopt_gm_npc`) и переживает save/load; `remove_entity` для NPC удаляет и запись (в том числе если NPC в L1).
 
 ### 13.5. NPC в ауре боя и матрица отношений
@@ -552,4 +555,71 @@ ENet создаётся с 4 каналами (`ENET_CHANNELS = 4`): канал 
 
 - `GmConsole`: статус и вкладка «Симуляция» показывают часы, регион, L2/L1, отряды, занятые smart objects, бюджеты и метрики; во вкладке «Мир» есть строки «NPC L1 · … · вне пузыря» и «Отряд L1 · … · клетка (x, y)», инспектор показывает LOD/фракцию/отряд/занятие/smart object/участие в бою, для токена — роль/клетку/шаги/состав; кнопки «Сохранить мир» / «Загрузить мир».
 - `tests/alife_smoke_test.gd` (через `tests/smoke_test.gd`): контент (99 записей, 8 NPC, 4 фракции, 2 отряда, 1 регион, 8 smart objects); `WorldClock`; `AlifeScheduler` (бюджеты, ротация, метрики); `AlifeSimulation` (стартовая раскладка, расписание 08:00/23:00/09:00/20:30, claims и capacity, гистерезис L2↔L1 14/17, сохранение позиции/патруля, бюджет и честная ротация, L1-токены и пауза в бою, бегство нейтрала и возврат к расписанию, save/load, GM-команды `save_world`/`load_world`, спавн/удаление NPC); `RelationshipMatrix` (все уровни приоритета, каскад фракций); `Encounter` (join_npc союзника и противника, ИИ, лог, колбэк угрозы).
-- Проверено: 2550 smoke-проверок; `run_net_integration.ps1`, `run_movement_integration.ps1`, `run_hero_integration.ps1`, `run_combat_integration.ps1`, `run_gm_integration.ps1`, `run_aura_integration.ps1` — все OK.
+- Проверено: 2550 smoke-проверок (на M1.6; с M1.7 — 2751, см. §14.3); `run_net_integration.ps1`, `run_movement_integration.ps1`, `run_hero_integration.ps1`, `run_combat_integration.ps1`, `run_gm_integration.ps1`, `run_aura_integration.ps1` — все OK.
+
+## 14. Полное сохранение/загрузка состояния среза (M1.7)
+
+> Решения — [`adr/0008-full-slice-save-load.md`](adr/0008-full-slice-save-load.md), правила/состав — `RULES_KNAVE.md` §16.
+
+### 14.1. Формат файла (`SliceSave`, `user://saves/<slot>.json`)
+
+```gdscript
+{
+    "format": "newairpg.slice",
+    "version": 2,                      # версия конверта (v1 — legacy-файл M1.6 без конверта)
+    "meta": { "world_id": "crossroads", "world_seed": 123456, "saved_at": 1760000000.0, "trigger_consumed": false },
+    "alife": { ... },                  # AlifeSimulation.export_state(), version 1: часы, записи NPC L1/L2, отряды, smart objects, объекты Мастера
+    "roster": {
+        "order": [1, 2],
+        "drafts": [ { "peer_id": 2, "slot": 2, "ability_rolls": {...}, "abilities": {...}, "hp_roll": 6,
+                      "swapped": false, "swap_first": "", "swap_second": "", "gear_rolls": {...},
+                      "discarded_gear_keys": [...], "weapon_item_id": "light_weapon" } ],
+        "heroes": [ { ...KnaveHero.to_dict(): abilities, hp, max_hp, level, xp, inventory{capacity_slots, entries[uid,item_id,quantity,quality], worn_armor_uid, worn_helmet_uid, held_uids} } ],
+        "dice": { "initial_seed": 123456, "rng_state": "...", "next_roll_id": 42, "log": [ ...KnaveDice.encode_roll... ] },
+    },
+    "movement": { "heroes": [ { "peer_id": 1, "position": [x, y, z], "yaw": 0.0 }, ... ] },
+    "encounter": {                     # Encounter.export_state(); {} — боя не было
+        "status": "active" | "ended", "outcome": "", "encounter_id": "goblin_patrol", "display_name": "...",
+        "round": 2, "initiative_roll": 5, "active_side": "heroes", "turn_time_left": 41.2, "pacing_scale": 1.0,
+        "extra_blocked": [[x, y], ...], "order": ["enemy:0", ...], "combatants": [ { ...полный Combatant... } ],
+        "total_enemies": 3, "morale_half_triggered": false, "leader_death_checked": false, "retreated": false,
+        "left_heroes": [ { "peer_id": 2, "cell": [x, y], "yaw": 0.0 } ],
+        "turn_order": ["hero:1", ...], "turn_index": 2, "initiative_values": [ { "id": "hero:1", "value": 6 } ],
+        "enemy_phase": "move" | "think" | "windup" | "recover" | "", "enemy_timer": 0.2,
+        "enemy_target_id": "hero:1", "enemy_move_path": [[x, y], ...],
+        "log": [ { "seq": 3, "round": 1, "kind": "attack_hit", "text": "...", "actor": "hero:1", "target": "enemy:0", "roll_ids": [2, 3] } ],
+        "log_seq": 12, "rolls": [ ...KnaveDice.encode_roll... ],
+    },
+    "gm": { "paused": false, "gm_log": [ { "seq": 1, "text": "..." } ], "last_reaction": {...}, "last_result": "...", "log_seq": 1 },
+}
+```
+
+- 64-битные `state_before`/`rng_state` хранятся строками (иначе JSON теряет точность); `JSON.stringify(..., full_precision = true)`.
+- Legacy-файл M1.6 (голый A-Life-срез `version = 1`, `region_id`/`records` на верхнем уровне) нормализуется в конверт с `meta.legacy = true` и пустыми `roster/movement/encounter/gm`.
+- Ошибки чтения: отсутствующий файл, битый JSON, неизвестный формат/версия конверта, неподдерживаемая версия A-Life, регион не найден, повреждённые данные героя/инвентаря/черновика, отсутствующая встреча/герой-боец не из партии, `world_id` не совпадает с текущим миром.
+
+### 14.2. Серверный API и поведение загрузки
+
+| Метод `NetSession` | Назначение |
+|---|---|
+| `save_game(slot = "quick") -> String` | Сохранить полный срез (только хост в активной сессии; разрешено в бою). `""` — успех |
+| `load_game(slot = "quick") -> String` | Загрузить срез (только хост в активной сессии), применить и разослать снапшоты. `""` — успех; при ошибке состояние не меняется |
+| `export_slice_state() -> Dictionary` | Собрать конверт в памяти (для тестов/диагностики) |
+| `GmService.save_callback/load_callback` | Колбэки, назначаемые `NetSession`; через них команды Мастера `save_world`/`load_world` вызывают `_save_slice/_load_slice`. Без колбэков — A-Life-фолбэк M1.6 |
+
+- **Атомарность:** загрузка сначала готовит новые `HeroRoster` (импорт под текущих игроков-участников), `MovementSimulation` и `Encounter` (если бой сохранялся) и проверяет их; затем импортирует A-Life-секцию; только после успеха коммитит объекты, перепривязывает `GmService` к новому ростеру/`KnaveDice`, импортирует состояние Мастера и восстанавливает `_trigger_consumed`/`_encounter_outcome_emitted`.
+- **Ростер под текущих участников:** сохранённые герой/черновик возвращаются для текущих игроков (`peer_id`), отсутствующие отбрасываются, новые получают свежий черновик. Загрузка боевого среза, где в бою участвует герой отсутствующего игрока, отклоняется.
+- **Движение:** позиции/повороты из сейва; скорость/ввод/`ack` сбрасываются в 0 (новый клиентский `seq` принимается сразу); игроки без записи в сейве — на точке спавна своего слота.
+- **Бой и мир:** герои-бойцы ставятся в центры боевых клеток; NPC-бойцы активного боя возвращаются в бой в A-Life (`restore_npc_in_combat`), HP/клетка/yaw синхронизируются; завершённый бой восстанавливается как `ended` (с исходом и журналом). Вселение снимается (реестр/записи NPC заменяются импортом A-Life).
+- **После загрузки** (`_after_slice_loaded`): рассылаются `snapshot` сессии (сид/мир из `meta`), `hero_roster`, `world_snapshot` (20 Гц), `world_info` (A-Life/пауза), `encounter` (или пустой `{}` через `RPC_SYNC_ENCOUNTER`, если боя нет) и `gm`-снапшот; обновляется сигнал паузы `EventBus.simulation_pause_changed`. `load_world` дополнительно пишет отметку «Мастер загрузил мир из слота …» в восстановленный журнал Мастера.
+- **Клиент:** пустой/`idle` снапшот боя заставляет `WorldScene` скрыть ауру, сбросить очередь/анимации боя и вернуть локального героя в реальное время; `CombatPanel` скрывается. Активный/завершённый снапшот боя обрабатывается существующей логикой (`_sync_enemies`, клетки героев, `CombatPanel`).
+
+### 14.3. Проверка M1.7 (smoke)
+
+- `tests/save_smoke_test.gd` (`SaveSmokeTest`, вызывается из `tests/smoke_test.gd`): `KnaveDice` (round-trip RNG/журнала через JSON, совпадение следующего броска и `roll_id`, 64-битное `state_before`), черновик и ростер (герой с HP/XP/качеством, черновик, новый игрок, отброшенный отсутствующий игрок, повреждённый инвентарь, пустые данные), `MovementSimulation` (позиции/поворот, новый игрок, сброс `ack`/ввода), `GmService` (пауза, журнал, реакция), `SliceSave` (конверт, legacy M1.6, ошибки версии/формата/файла, путь слота), `Encounter` (активный бой с движением/экипировкой/вторым перемещением/фазой противника/арбитражем/состояниями/журналом и бросками; завершённый бой; ошибки импорта), NPC-боец (`join_npc`, `restore_npc_in_combat`).
+- `_test_slice_save_load_session` в `tests/smoke_test.gd`: живой цикл через `NetSession` без ENet-клиентов — сессия A: герой, движение, сохранение вне боя, бой, ход героя, убрать оружие, второе перемещение, сохранение в бою; сессия B: до загрузки свежий черновик и нет боя → `load_game` боевого слота (бой активен, раунд/очередь/герой-боец/экипировка/журнал/броски/герой/инвентарь/позиция/часы и записи A-Life совпадают, бой продолжается до хода героя и завершение хода работает) → `load_game` небоевого слота посреди боя (бой снят, пустой снапшот боя, герой и позиция восстановлены, герой снова двигается) → сохранение с паузой; сессия C: загрузка паузы (`is_paused_by_gm() == true`); отсутствующий слот — ошибка без изменения состояния.
+- **Проверено:** 2751 smoke-проверка (`run_smoke_tests.ps1`, `--quit-after 4000`); `run_net_integration.ps1`, `run_movement_integration.ps1`, `run_hero_integration.ps1`, `run_combat_integration.ps1`, `run_gm_integration.ps1`, `run_aura_integration.ps1` — все OK.
+
+### 14.4. Границы M1.7
+
+Не входят: загрузка в лобби/до старта сессии, сохранение состава участников/ролей и реконнект, оффлайн-догон A-Life, несколько слотов в UI, история/отмена загрузок, сжатие/шифрование сейва, dedicated-сцена.

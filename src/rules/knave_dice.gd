@@ -145,6 +145,67 @@ func set_rng_state(state: int) -> void:
 	_rng.state = state
 
 
+## --- M1.7: сохранение состояния RNG и журнала бросков (JSON-совместимо) ---
+
+## Снять состояние генератора и журнала для сохранения среза. 64-битное состояние RNG
+## хранится строкой, чтобы не потерять точность при прохождении через JSON.
+func export_state() -> Dictionary:
+	var log_out: Array = []
+	for entry: Dictionary in _log:
+		log_out.append(encode_roll(entry))
+	return {
+		"initial_seed": initial_seed,
+		"rng_state": str(_rng.state),
+		"next_roll_id": _next_roll_id,
+		"log": log_out,
+	}
+
+
+## Восстановить генератор и журнал из сохранения (дальнейшие броски детерминированно продолжаются).
+func import_state(data: Dictionary) -> void:
+	initial_seed = int(data.get("initial_seed", 0))
+	_rng.seed = initial_seed
+	var state_text: String = str(data.get("rng_state", ""))
+	if not state_text.is_empty():
+		_rng.state = int(state_text)
+	_next_roll_id = maxi(1, int(data.get("next_roll_id", 1)))
+	_log.clear()
+	var raw_log: Variant = data.get("log", [])
+	if raw_log is Array:
+		for raw_variant: Variant in raw_log as Array:
+			if raw_variant is Dictionary:
+				_log.append(decode_roll(raw_variant as Dictionary))
+
+
+## Запись журнала → JSON-совместимая копия (state_before — строкой).
+static func encode_roll(entry: Dictionary) -> Dictionary:
+	var out: Dictionary = entry.duplicate(true)
+	out["state_before"] = str(int(entry.get("state_before", 0)))
+	return out
+
+
+## JSON-совместимая копия → запись журнала с целочисленными полями (JSON читает числа как float).
+static func decode_roll(raw: Dictionary) -> Dictionary:
+	var out: Dictionary = raw.duplicate(true)
+	for key: String in ["roll_id", "sides", "kept", "bonus", "modifier", "total", "target", "natural", "seed"]:
+		if out.has(key):
+			out[key] = int(out[key])
+	if out.has("state_before"):
+		out["state_before"] = int(str(out["state_before"]))
+	if out.has("dice") and out["dice"] is Array:
+		var dice_out: Array = []
+		for die_variant: Variant in out["dice"] as Array:
+			dice_out.append(int(die_variant))
+		out["dice"] = dice_out
+	for key: String in ["has_target", "success", "is_natural_20", "is_natural_1"]:
+		if out.has(key):
+			out[key] = bool(out[key])
+	for key: String in ["kind", "actor", "label", "mode", "ability"]:
+		if out.has(key):
+			out[key] = str(out[key])
+	return out
+
+
 func _append_log(entry: Dictionary) -> void:
 	_log.append(entry)
 	_next_roll_id += 1

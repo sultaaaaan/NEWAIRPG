@@ -262,6 +262,9 @@ func start_session() -> void:
 	_alife.configure(_world, null, int(start_snapshot.get("world_seed", 0)), _current_focus_cells())
 	_gm = GmService.new()
 	_gm.configure(_world, _hero_roster, _alife)
+	# M1.7: команды Мастера save_world/load_world сохраняют/загружают полный срез через NetSession.
+	_gm.save_callback = Callable(self, "_gm_save_slice")
+	_gm.load_callback = Callable(self, "_gm_load_slice")
 	_npc_combat_signature = ""
 	_last_pause_emitted = false
 	_last_gm_npc_input_seq = 0
@@ -383,6 +386,165 @@ func start_encounter(encounter_id: String = "") -> bool:
 ## Активен ли бой (по последнему снапшоту; одинаково для хоста и клиентов).
 func is_in_combat() -> bool:
 	return str(latest_encounter.get("status", "")) == Encounter.STATUS_ACTIVE
+
+
+## --- M1.7: полное сохранение/загрузка состояния среза ---
+
+## Сохранить полный срез в слот (только хост в активной сессии). Доступно и во время боя.
+## Возвращает "" или текст ошибки. Слот по умолчанию «quick» → user://saves/quick.json.
+func save_game(slot: String = "quick") -> String:
+	if mode != Mode.HOST or phase != Phase.IN_SESSION or _session_service == null:
+		return "Сохранение доступно только хосту в активной сессии"
+	return _save_slice(slot)
+
+
+## Загрузить полный срез из слота (только хост в активной сессии) и разослать снапшоты.
+## Возвращает "" или текст ошибки; при ошибке текущее состояние не меняется.
+func load_game(slot: String = "quick") -> String:
+	if mode != Mode.HOST or phase != Phase.IN_SESSION or _session_service == null:
+		return "Загрузка доступна только хосту в активной сессии"
+	var error: String = _load_slice(slot)
+	if error.is_empty():
+		_after_slice_loaded()
+	return error
+
+
+## Собрать JSON-совместимое состояние среза: метаданные сессии, A-Life, ростер героев,
+## позиции, бой (если был/идёт) и состояние Мастера.
+func export_slice_state() -> Dictionary:
+	var session_snap: Dictionary = _session_service.get_snapshot() if _session_service != null else {}
+	var meta: Dictionary = {
+		"world_id": str(session_snap.get("world_id", "")),
+		"world_seed": int(session_snap.get("world_seed", 0)),
+		"saved_at": Time.get_unix_time_from_system(),
+		"trigger_consumed": _trigger_consumed,
+	}
+	var encounter_state: Dictionary = {}
+	if _encounter != null:
+		encounter_state = _encounter.export_state()
+	return SliceSave.make_envelope(
+		meta,
+		_alife.export_state() if _alife != null else {},
+		_hero_roster.export_state() if _hero_roster != null else {},
+		_movement_sim.export_state() if _movement_sim != null else {},
+		encounter_state,
+		_gm.export_state() if _gm != null else {}
+	)
+
+
+func _save_slice(slot: String) -> String:
+	if _alife == null or _hero_roster == null or _movement_sim == null or _gm == null:
+		return "Сессия не активна"
+	var path: String = SliceSave.slot_path(slot)
+	return SliceSave.write_file(path, export_slice_state())
+
+
+## Загрузить срез без рассылки (вызывается из load_game и из GM-команды load_world).
+## Сначала готовятся новые ростер/движение/бой, затем применяется A-Life и состояние коммитится:
+## при любой ошибке текущее состояние остаётся прежним.
+func _load_slice(slot: String) -> String:
+	if mode != Mode.HOST or phase != Phase.IN_SESSION or _session_service == null:
+		return "Загрузка доступна только хосту в активной сессии"
+	if _alife == null or _hero_roster == null or _movement_sim == null or _gm == null:
+		return "Сессия не активна"
+	var path: String = SliceSave.slot_path(slot)
+	var read: Dictionary = SliceSave.read_file(path)
+	var read_error: String = str(read.get("error", ""))
+	if not read_error.is_empty():
+		return read_error
+	var data: Dictionary = read["data"] as Dictionary
+	var meta: Dictionary = data.get("meta", {}) as Dictionary
+	var session_snap: Dictionary = _session_service.get_snapshot()
+	var participants: Array = session_snap.get("participants", []) as Array
+	var current_world_id: String = str(session_snap.get("world_id", ""))
+	var saved_world_id: String = str(meta.get("world_id", ""))
+	if (
+		not bool(meta.get("legacy", false))
+		and not saved_world_id.is_empty() and not current_world_id.is_empty()
+		and saved_world_id != current_world_id
+	):
+		return "Сохранение относится к другому миру: %s" % saved_world_id
+	# 1. Ростер героев (черновики, инвентари, RNG бросков) — в новый объект.
+	var new_roster: HeroRoster = HeroRoster.new()
+	var roster_error: String = new_roster.import_state(
+		data.get("roster", {}) as Dictionary, participants, int(meta.get("world_seed", 0))
+	)
+	if not roster_error.is_empty():
+		return roster_error
+	# 2. Позиции героев — в новую симуляцию движения.
+	var new_movement: MovementSimulation = MovementSimulation.new()
+	new_movement.import_state(data.get("movement", {}) as Dictionary, participants)
+	# 3. Бой (активный или завершённый) — в новый Encounter.
+	var new_encounter: Encounter = null
+	var encounter_state: Dictionary = data.get("encounter", {}) as Dictionary
+	if not encounter_state.is_empty() and str(encounter_state.get("status", Encounter.STATUS_IDLE)) != Encounter.STATUS_IDLE:
+		new_encounter = Encounter.new()
+		var encounter_error: String = new_encounter.import_state(encounter_state, new_roster, new_roster.get_dice())
+		if not encounter_error.is_empty():
+			return encounter_error
+	# 4. A-Life-срез и объекты Мастера (импорт сам проверяет версию/регион; при ошибке не коммитим).
+	var alife_error: String = _alife.import_state(data.get("alife", {}) as Dictionary)
+	if not alife_error.is_empty():
+		return alife_error
+	# 5. Коммит: новый ростер/движение/бой, состояние Мастера (пауза, журналы). Вселение снято
+	#    (реестр и записи NPC заменены импортом A-Life).
+	_hero_roster = new_roster
+	_movement_sim = new_movement
+	_gm.roster = new_roster
+	_gm.dice = new_roster.get_dice()
+	_gm.import_state(data.get("gm", {}) as Dictionary)
+	if new_encounter != null:
+		new_encounter.changed.connect(_on_encounter_changed)
+		new_encounter.npc_damaged_callback = Callable(self, "_on_npc_damaged_in_combat")
+	_encounter = new_encounter
+	_encounter_outcome_emitted = new_encounter != null and new_encounter.status == Encounter.Status.ENDED
+	_trigger_consumed = bool(meta.get("trigger_consumed", false))
+	_npc_combat_signature = ""
+	_last_gm_npc_input_seq = 0
+	_world_snapshot_accumulator = 0.0
+	# Метаданные сессии: сид/мир из сохранения (для legacy-сейва M1.6 сид берём из A-Life).
+	if not bool(meta.get("legacy", false)) and meta.has("world_seed"):
+		_session_service.world_seed = int(meta.get("world_seed", _session_service.world_seed))
+	if not saved_world_id.is_empty():
+		_session_service.world_id = saved_world_id
+	# 6. Согласование восстановленного боя с миром: герои-бойцы — на боевые клетки,
+	#    NPC-бойцы — снова в бою в A-Life, HP/клетки синхронизируются.
+	if _encounter != null:
+		if _encounter.is_active():
+			for combatant: Combatant in _encounter.get_combatants():
+				if combatant.is_npc():
+					_alife.restore_npc_in_combat(combatant.world_npc_id, combatant.team, combatant.side_detail)
+		for hero: KnaveHero in _hero_roster.get_heroes():
+			var hero_combatant: Combatant = _encounter.get_hero_combatant(hero.peer_id)
+			if hero_combatant != null:
+				_movement_sim.place_hero(hero.peer_id, GridMetrics.cell_center(hero_combatant.cell), hero_combatant.yaw)
+		_sync_npcs_from_encounter()
+	return ""
+
+
+func _gm_save_slice(slot: String) -> Dictionary:
+	var error: String = _save_slice(slot)
+	return {"ok": error.is_empty(), "error": error}
+
+
+func _gm_load_slice(slot: String) -> Dictionary:
+	var error: String = _load_slice(slot)
+	return {"ok": error.is_empty(), "error": error}
+
+
+## Разослать все снапшоты после загрузки среза: сессия (сид/мир), ростер, мир, бой, A-Life, Мастер.
+func _after_slice_loaded() -> void:
+	_npc_combat_signature = ""
+	_server_broadcast_snapshot()
+	_broadcast_hero_roster()
+	_broadcast_world_snapshot()
+	_broadcast_world_info()
+	if _encounter != null:
+		_broadcast_encounter()
+	else:
+		_broadcast_empty_encounter()
+	_broadcast_gm_snapshot()
+	_update_pause_signal()
 
 
 ## Перемещение героя в клетку (x, y) в пределах movement_left.
@@ -1159,6 +1321,22 @@ func _broadcast_encounter() -> void:
 			rpc_id(peer_id, RPC_SYNC_ENCOUNTER, encounter_snapshot)
 
 
+## После загрузки среза без боя: сбросить у клиентов панель/ауру прошлого боя пустым снапшотом.
+func _broadcast_empty_encounter() -> void:
+	_apply_encounter({})
+	if mode != Mode.HOST:
+		return
+	var connected_peers: PackedInt32Array = multiplayer.get_peers()
+	var participants: Array = []
+	if _session_service != null:
+		participants = _session_service.get_snapshot().get("participants", [])
+	for participant_variant: Variant in participants:
+		var participant: Dictionary = participant_variant
+		var peer_id: int = int(participant.get("peer_id", 0))
+		if peer_id != HOST_PEER_ID and connected_peers.has(peer_id):
+			rpc_id(peer_id, RPC_SYNC_ENCOUNTER, {})
+
+
 func _apply_encounter(encounter_snapshot: Dictionary) -> void:
 	latest_encounter = encounter_snapshot
 	encounter_changed.emit(encounter_snapshot)
@@ -1211,12 +1389,13 @@ func _server_handle_gm_command(peer_id: int, action: String, payload: Dictionary
 	var notice: String = str(result.get("notice", ""))
 	if not notice.is_empty():
 		_broadcast_gm_notice(notice)
+	if action == "load_world":
+		# M1.7: загрузка могла заменить героев, позиции, бой, паузу, A-Life и объекты —
+		# рассылаем все снапшоты (сессия, ростер, мир, бой, A-Life, Мастер).
+		_after_slice_loaded()
+		return
 	if action == "pause":
 		_update_pause_signal()
-		_broadcast_world_snapshot()
-	if action == "load_world":
-		# Загрузка могла сменить LOD/позиции NPC и объекты — шлём и быстрый снапшот движения.
-		_npc_combat_signature = ""
 		_broadcast_world_snapshot()
 	_broadcast_world_info()
 	_broadcast_gm_snapshot()

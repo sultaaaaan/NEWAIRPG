@@ -605,6 +605,20 @@ func _on_encounter_changed(encounter_snapshot: Dictionary) -> void:
 func _apply_encounter_snapshot(snapshot: Dictionary) -> void:
 	var snapshot_status: String = str(snapshot.get("status", Encounter.STATUS_IDLE))
 	if snapshot_status == Encounter.STATUS_IDLE or snapshot.is_empty():
+		# M1.7: загрузка среза без боя посреди активного боя — гасим ауру/очередь и возвращаем
+		# локального героя в реальное время по первому снапшоту мира.
+		if _combat_active:
+			_combat_active = false
+			_combatant_peers.clear()
+			_local_in_combat = false
+			_combat_hero_anims.clear()
+			_combat_cells.clear()
+			_update_combat_aura_overlay(snapshot)
+			_resync_after_combat = true
+			if _local_predictor != null:
+				_local_predictor.set_active(false)
+			_sync_predictor_with_hero_state()
+			_refresh_hud(NetSession.snapshot)
 		return
 	if _trigger_marker != null:
 		_trigger_marker.visible = false

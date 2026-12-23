@@ -2074,3 +2074,354 @@ static func yaw_from_delta(delta: Vector2i) -> float:
 
 func _face_towards(c: Combatant, target_cell: Vector2i) -> void:
 	c.yaw = yaw_from_delta(target_cell - c.cell)
+
+
+# --- M1.7: сохранение/восстановление состояния боя ---
+
+## Полное JSON-совместимое состояние встречи: участники, очередь ходов, фаза хода противника,
+## таймер, состояния/эффекты, флаги морали, журнал и броски. Пустое состояние (IDLE) не сохраняется.
+func export_state() -> Dictionary:
+	var combatants_out: Array = []
+	for c_id: String in _order:
+		if _combatants.has(c_id):
+			combatants_out.append(_combatant_to_save(_combatants[c_id] as Combatant))
+	var extra_blocked_out: Array = []
+	for cell: Vector2i in _extra_blocked_cells:
+		extra_blocked_out.append([cell.x, cell.y])
+	var path_out: Array = []
+	for cell: Vector2i in _enemy_move_path:
+		path_out.append([cell.x, cell.y])
+	var initiative_out: Array = []
+	for c_id: String in _order:
+		initiative_out.append({"id": c_id, "value": int(_initiative_values.get(c_id, 0))})
+	var left_out: Array = []
+	for peer_key: Variant in _left_heroes.keys():
+		var left: Dictionary = _left_heroes[peer_key] as Dictionary
+		left_out.append({
+			"peer_id": int(peer_key),
+			"cell": _cell_to_array(left.get("cell", Vector2i.ZERO) as Vector2i),
+			"yaw": float(left.get("yaw", 0.0)),
+		})
+	var log_out: Array = []
+	for entry: Dictionary in _log:
+		log_out.append(_log_to_save(entry))
+	var rolls_out: Array = []
+	for roll: Dictionary in _rolls:
+		rolls_out.append(KnaveDice.encode_roll(roll))
+	return {
+		"status": status_key(),
+		"outcome": outcome,
+		"encounter_id": encounter_id,
+		"display_name": display_name,
+		"round": round_number,
+		"initiative_roll": initiative_roll,
+		"active_side": active_side,
+		"turn_time_left": turn_time_left,
+		"pacing_scale": pacing_scale,
+		"extra_blocked": extra_blocked_out,
+		"order": _order.duplicate(),
+		"combatants": combatants_out,
+		"total_enemies": _total_enemies,
+		"morale_half_triggered": _morale_half_triggered,
+		"leader_death_checked": _leader_death_checked,
+		"retreated": _retreated,
+		"left_heroes": left_out,
+		"turn_order": _turn_order.duplicate(),
+		"turn_index": _turn_index,
+		"initiative_values": initiative_out,
+		"enemy_phase": _enemy_phase,
+		"enemy_timer": _enemy_timer,
+		"enemy_target_id": _enemy_target_id,
+		"enemy_move_path": path_out,
+		"log": log_out,
+		"log_seq": _log_seq,
+		"rolls": rolls_out,
+	}
+
+
+## Восстановить встречу в этом (новом) объекте Encounter. Возвращает "" или текст ошибки.
+## Ростер и генератор бросков должны быть уже восстановлены из того же сохранения.
+func import_state(data: Dictionary, roster: HeroRoster, dice: KnaveDice) -> String:
+	if roster == null or dice == null:
+		return "Бой недоступен: нет партии героев"
+	_reset_state()
+	_roster = roster
+	_dice = dice
+	var status_text: String = str(data.get("status", STATUS_IDLE))
+	match status_text:
+		STATUS_ACTIVE:
+			status = Status.ACTIVE
+		STATUS_ENDED:
+			status = Status.ENDED
+		STATUS_IDLE:
+			status = Status.IDLE
+		_:
+			return "Неизвестный статус боя в сохранении: %s" % status_text
+	encounter_id = str(data.get("encounter_id", ""))
+	if status != Status.IDLE:
+		_definition = ContentDB.get_encounter(encounter_id)
+		if _definition == null:
+			return "Встреча из сохранения не найдена: %s" % encounter_id
+	display_name = str(data.get("display_name", _definition.display_name if _definition != null else ""))
+	outcome = str(data.get("outcome", ""))
+	round_number = int(data.get("round", 0))
+	initiative_roll = int(data.get("initiative_roll", 0))
+	active_side = str(data.get("active_side", ""))
+	turn_time_left = float(data.get("turn_time_left", 0.0))
+	pacing_scale = maxf(0.0, float(data.get("pacing_scale", 1.0)))
+	turn_order_override = []
+	# Статичные препятствия + объекты Мастера.
+	var raw_blocked: Variant = data.get("extra_blocked", [])
+	if raw_blocked is Array:
+		for cell_variant: Variant in raw_blocked as Array:
+			_extra_blocked_cells.append(_array_to_cell(cell_variant))
+	_blocked_base = CombatGrid.make_blocked(_extra_blocked_cells)
+	# Участники.
+	var raw_combatants: Variant = data.get("combatants", [])
+	if raw_combatants is Array:
+		for c_variant: Variant in raw_combatants as Array:
+			if not (c_variant is Dictionary):
+				return "Повреждённые данные участника боя"
+			var c: Combatant = _combatant_from_save(c_variant as Dictionary)
+			if c.id.is_empty() or _combatants.has(c.id):
+				return "Повреждённый идентификатор участника боя"
+			if c.is_hero() and roster.get_hero(c.peer_id) == null:
+				return "Герой из сохранения не найден в партии: %s" % c.id
+			_combatants[c.id] = c
+	var raw_order: Variant = data.get("order", [])
+	if raw_order is Array:
+		for id_variant: Variant in raw_order as Array:
+			var c_id: String = str(id_variant)
+			if not _combatants.has(c_id):
+				return "Повреждённый порядок участников боя: %s" % c_id
+			if not _order.has(c_id):
+				_order.append(c_id)
+	for c_id: String in _combatants.keys():
+		if not _order.has(c_id):
+			_order.append(c_id)
+	if status != Status.IDLE and _order.is_empty():
+		return "В сохранении боя нет участников"
+	_total_enemies = int(data.get("total_enemies", 0))
+	_morale_half_triggered = bool(data.get("morale_half_triggered", false))
+	_leader_death_checked = bool(data.get("leader_death_checked", false))
+	_retreated = bool(data.get("retreated", false))
+	var raw_left: Variant = data.get("left_heroes", [])
+	if raw_left is Array:
+		for left_variant: Variant in raw_left as Array:
+			if not (left_variant is Dictionary):
+				continue
+			var left: Dictionary = left_variant as Dictionary
+			_left_heroes[int(left.get("peer_id", 0))] = {
+				"cell": _array_to_cell(left.get("cell", [0, 0])),
+				"yaw": float(left.get("yaw", 0.0)),
+			}
+	# Очередь ходов и машина состояний хода противника.
+	var raw_turn_order: Variant = data.get("turn_order", [])
+	if raw_turn_order is Array:
+		for id_variant: Variant in raw_turn_order as Array:
+			var c_id: String = str(id_variant)
+			if _combatants.has(c_id) and not _turn_order.has(c_id):
+				_turn_order.append(c_id)
+	_turn_index = int(data.get("turn_index", -1))
+	if _turn_order.is_empty():
+		_turn_index = -1
+	else:
+		_turn_index = clampi(_turn_index, -1, _turn_order.size() - 1)
+	var raw_initiative: Variant = data.get("initiative_values", [])
+	if raw_initiative is Array:
+		for entry_variant: Variant in raw_initiative as Array:
+			if not (entry_variant is Dictionary):
+				continue
+			var entry: Dictionary = entry_variant as Dictionary
+			var c_id: String = str(entry.get("id", ""))
+			if _combatants.has(c_id):
+				_initiative_values[c_id] = int(entry.get("value", 0))
+	_enemy_phase = str(data.get("enemy_phase", ""))
+	_enemy_timer = float(data.get("enemy_timer", 0.0))
+	_enemy_target_id = str(data.get("enemy_target_id", ""))
+	var raw_path: Variant = data.get("enemy_move_path", [])
+	if raw_path is Array:
+		for cell_variant: Variant in raw_path as Array:
+			_enemy_move_path.append(_array_to_cell(cell_variant))
+	# Журнал и броски.
+	var raw_log: Variant = data.get("log", [])
+	if raw_log is Array:
+		for entry_variant: Variant in raw_log as Array:
+			if entry_variant is Dictionary:
+				_log.append(_log_from_save(entry_variant as Dictionary))
+	_log_seq = maxi(int(data.get("log_seq", 0)), _log.size())
+	var raw_rolls: Variant = data.get("rolls", [])
+	if raw_rolls is Array:
+		for roll_variant: Variant in raw_rolls as Array:
+			if roll_variant is Dictionary:
+				_rolls.append(KnaveDice.decode_roll(roll_variant as Dictionary))
+	return ""
+
+
+func _combatant_to_save(c: Combatant) -> Dictionary:
+	return {
+		"id": c.id,
+		"kind": c.kind,
+		"team": c.team,
+		"peer_id": c.peer_id,
+		"index": c.index,
+		"world_npc_id": c.world_npc_id,
+		"faction_id": c.faction_id,
+		"side_reason": c.side_reason,
+		"side_detail": c.side_detail.duplicate(true),
+		"display_name": c.display_name,
+		"cell": _cell_to_array(c.cell),
+		"yaw": c.yaw,
+		"hp": c.hp,
+		"max_hp": c.max_hp,
+		"base_armor_class": c.base_armor_class,
+		"armor_quality": c.armor_quality,
+		"armor_max_quality": c.armor_max_quality,
+		"hd": c.hd,
+		"attack_bonus": c.attack_bonus,
+		"str_bonus": c.str_bonus,
+		"dex_bonus": c.dex_bonus,
+		"con_bonus": c.con_bonus,
+		"int_bonus": c.int_bonus,
+		"wis_bonus": c.wis_bonus,
+		"speed_cells": c.speed_cells,
+		"movement_left": c.movement_left,
+		"action_used": c.action_used,
+		"finished": c.finished,
+		"alive": c.alive,
+		"conscious": c.conscious,
+		"fled": c.fled,
+		"asleep": c.asleep,
+		"prone": c.prone,
+		"disarmed": c.disarmed,
+		"hasted": c.hasted,
+		"ward_bonus": c.ward_bonus,
+		"morale": c.morale,
+		"is_leader": c.is_leader,
+		"morale_half_checked": c.morale_half_checked,
+		"weapon_item_id": c.weapon_item_id,
+		"weapon_name": c.weapon_name,
+		"weapon_damage_sides": c.weapon_damage_sides,
+		"weapon_attack_mode": c.weapon_attack_mode,
+		"weapon_range_cells": c.weapon_range_cells,
+		"weapon_quality": c.weapon_quality,
+		"weapon_max_quality": c.weapon_max_quality,
+		"spell_used_uids": _int_array(c.spell_used_uids),
+		"arbiter_mode": c.arbiter_mode,
+		"arbiter_combo": c.arbiter_combo,
+		"arbiter_free_stunt": c.arbiter_free_stunt,
+	}
+
+
+func _combatant_from_save(data: Dictionary) -> Combatant:
+	var c: Combatant = Combatant.new()
+	c.id = str(data.get("id", ""))
+	c.kind = str(data.get("kind", Combatant.KIND_ENEMY))
+	c.team = str(data.get("team", Combatant.TEAM_ENEMIES))
+	c.peer_id = int(data.get("peer_id", 0))
+	c.index = int(data.get("index", -1))
+	c.world_npc_id = str(data.get("world_npc_id", ""))
+	c.faction_id = str(data.get("faction_id", ""))
+	c.side_reason = str(data.get("side_reason", ""))
+	var raw_detail: Variant = data.get("side_detail", {})
+	c.side_detail = (raw_detail as Dictionary).duplicate(true) if raw_detail is Dictionary else {}
+	c.display_name = str(data.get("display_name", ""))
+	c.cell = _array_to_cell(data.get("cell", [0, 0]))
+	c.yaw = float(data.get("yaw", 0.0))
+	c.hp = int(data.get("hp", 1))
+	c.max_hp = int(data.get("max_hp", c.hp))
+	c.base_armor_class = int(data.get("base_armor_class", KnaveRules.BASE_ARMOR_DEFENSE))
+	c.armor_quality = int(data.get("armor_quality", 0))
+	c.armor_max_quality = int(data.get("armor_max_quality", 0))
+	c.hd = int(data.get("hd", 1))
+	c.attack_bonus = int(data.get("attack_bonus", 1))
+	c.str_bonus = int(data.get("str_bonus", 1))
+	c.dex_bonus = int(data.get("dex_bonus", 1))
+	c.con_bonus = int(data.get("con_bonus", 1))
+	c.int_bonus = int(data.get("int_bonus", 1))
+	c.wis_bonus = int(data.get("wis_bonus", 1))
+	c.speed_cells = int(data.get("speed_cells", GridMetrics.BASE_SPEED_CELLS))
+	c.movement_left = int(data.get("movement_left", 0))
+	c.action_used = bool(data.get("action_used", false))
+	c.finished = bool(data.get("finished", false))
+	c.alive = bool(data.get("alive", true))
+	c.conscious = bool(data.get("conscious", true))
+	c.fled = bool(data.get("fled", false))
+	c.asleep = bool(data.get("asleep", false))
+	c.prone = bool(data.get("prone", false))
+	c.disarmed = bool(data.get("disarmed", false))
+	c.hasted = bool(data.get("hasted", false))
+	c.ward_bonus = int(data.get("ward_bonus", 0))
+	c.morale = int(data.get("morale", 7))
+	c.is_leader = bool(data.get("is_leader", false))
+	c.morale_half_checked = bool(data.get("morale_half_checked", false))
+	c.weapon_item_id = str(data.get("weapon_item_id", ""))
+	c.weapon_name = str(data.get("weapon_name", ""))
+	c.weapon_damage_sides = int(data.get("weapon_damage_sides", 0))
+	c.weapon_attack_mode = str(data.get("weapon_attack_mode", "melee"))
+	c.weapon_range_cells = int(data.get("weapon_range_cells", 0))
+	c.weapon_quality = int(data.get("weapon_quality", 0))
+	c.weapon_max_quality = int(data.get("weapon_max_quality", 0))
+	c.spell_used_uids.clear()
+	var raw_spells: Variant = data.get("spell_used_uids", [])
+	if raw_spells is Array:
+		for uid_variant: Variant in raw_spells as Array:
+			c.spell_used_uids.append(int(uid_variant))
+	c.arbiter_mode = str(data.get("arbiter_mode", ""))
+	c.arbiter_combo = bool(data.get("arbiter_combo", false))
+	c.arbiter_free_stunt = bool(data.get("arbiter_free_stunt", false))
+	return c
+
+
+func _log_to_save(entry: Dictionary) -> Dictionary:
+	var roll_ids_out: Array = []
+	var raw_ids: Variant = entry.get("roll_ids", [])
+	if raw_ids is Array:
+		for id_variant: Variant in raw_ids as Array:
+			roll_ids_out.append(int(id_variant))
+	return {
+		"seq": int(entry.get("seq", 0)),
+		"round": int(entry.get("round", 0)),
+		"kind": str(entry.get("kind", "")),
+		"text": str(entry.get("text", "")),
+		"actor": str(entry.get("actor", "")),
+		"target": str(entry.get("target", "")),
+		"roll_ids": roll_ids_out,
+	}
+
+
+func _log_from_save(raw: Dictionary) -> Dictionary:
+	var roll_ids_out: Array[int] = []
+	var raw_ids: Variant = raw.get("roll_ids", [])
+	if raw_ids is Array:
+		for id_variant: Variant in raw_ids as Array:
+			roll_ids_out.append(int(id_variant))
+	return {
+		"seq": int(raw.get("seq", 0)),
+		"round": int(raw.get("round", 0)),
+		"kind": str(raw.get("kind", "")),
+		"text": str(raw.get("text", "")),
+		"actor": str(raw.get("actor", "")),
+		"target": str(raw.get("target", "")),
+		"roll_ids": roll_ids_out,
+	}
+
+
+static func _cell_to_array(cell: Vector2i) -> Array:
+	return [cell.x, cell.y]
+
+
+static func _array_to_cell(value: Variant) -> Vector2i:
+	if value is Vector2i:
+		return value as Vector2i
+	if value is Array and (value as Array).size() >= 2:
+		var arr: Array = value as Array
+		return Vector2i(int(arr[0]), int(arr[1]))
+	return Vector2i.ZERO
+
+
+static func _int_array(values: Array[int]) -> Array:
+	var out: Array = []
+	for value: int in values:
+		out.append(value)
+	return out
