@@ -29,6 +29,8 @@ var last_result: String = ""
 ## Сигнатура: (slot: String) -> Dictionary {ok, error}. Если не заданы — остаётся A-Life-фолбэк M1.6.
 var save_callback: Callable = Callable()
 var load_callback: Callable = Callable()
+## M1.7+: автосохранение полного среза в слот «autosave» (переключается Мастером в GM-консоли).
+var autosave_enabled: bool = true
 
 var _log_seq: int = 0
 
@@ -39,6 +41,7 @@ func configure(p_registry: WorldEntityRegistry, p_roster: HeroRoster, p_alife: A
 	alife = p_alife
 	dice = p_roster.get_dice() if p_roster != null else null
 	paused = false
+	autosave_enabled = true
 	gm_log.clear()
 	last_reaction = {}
 	last_result = ""
@@ -132,6 +135,8 @@ func _execute(action: String, payload: Dictionary, encounter: Encounter) -> Dict
 			return _do_save_world(payload, encounter)
 		"load_world":
 			return _do_load_world(payload, encounter)
+		"set_autosave":
+			return _do_set_autosave(payload)
 		_:
 			return _fail("Неизвестная команда Мастера: %s" % action)
 
@@ -290,6 +295,16 @@ func _do_load_world(payload: Dictionary, encounter: Encounter) -> Dictionary:
 	return _ok("")
 
 
+## Включить/выключить автосохранение в слот «autosave» (сервер сохраняет срез по таймеру и после боя).
+func _do_set_autosave(payload: Dictionary) -> Dictionary:
+	var new_enabled: bool = bool(payload.get("enabled", not autosave_enabled))
+	if new_enabled == autosave_enabled:
+		return _ok("")
+	autosave_enabled = new_enabled
+	_log("Мастер включил автосохранение." if autosave_enabled else "Мастер выключил автосохранение.")
+	return _ok("")
+
+
 static func _callback_error(result_variant: Variant) -> String:
 	if result_variant is Dictionary:
 		var result: Dictionary = result_variant as Dictionary
@@ -312,12 +327,14 @@ func export_state() -> Dictionary:
 		"last_reaction": last_reaction.duplicate(true),
 		"last_result": last_result,
 		"log_seq": _log_seq,
+		"autosave_enabled": autosave_enabled,
 	}
 
 
 ## Восстановить паузу/журналы Мастера. Вселение не сохраняется и снимается загрузкой.
 func import_state(data: Dictionary) -> void:
 	paused = bool(data.get("paused", false))
+	autosave_enabled = bool(data.get("autosave_enabled", true))
 	gm_log.clear()
 	var max_seq: int = 0
 	var raw_log: Variant = data.get("gm_log", [])

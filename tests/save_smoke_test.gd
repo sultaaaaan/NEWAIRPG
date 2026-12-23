@@ -242,8 +242,21 @@ func _test_gm_state_roundtrip() -> void:
 	_check_eq(restored.gm_log.size(), gm.gm_log.size(), "журнал действий Мастера восстановлен")
 	_check_eq(restored.gm_log.back()["text"], gm.gm_log.back()["text"], "последняя запись журнала Мастера совпадает")
 	_check_eq(str(restored.last_reaction.get("label", "")), str(gm.last_reaction.get("label", "")), "реакция NPC восстановлена")
+	_check_eq(restored.autosave_enabled, true, "автосохранение включено по умолчанию и восстановлено")
 	restored.execute("message", {"text": "После загрузки"}, null)
 	_check(int(restored.gm_log.back()["seq"]) > int(gm.gm_log.back()["seq"]), "счётчик журнала Мастера продолжается")
+	# M1.7+: переключатель автосохранения Мастером и его сохранение в срезе.
+	var toggle_off: Dictionary = restored.execute("set_autosave", {"enabled": false}, null)
+	_check(bool(toggle_off.get("ok", false)), "GM-команда set_autosave выполнена")
+	_check_eq(restored.autosave_enabled, false, "автосохранение выключено командой Мастера")
+	_check(str(restored.gm_log.back()["text"]).contains("выключил автосохранение"), "переключение автосохранения пишется в журнал Мастера")
+	var disabled_state: Dictionary = _json_roundtrip(restored.export_state()) as Dictionary
+	var third_gm: GmService = GmService.new()
+	third_gm.configure(registry, roster, sim)
+	third_gm.import_state(disabled_state)
+	_check_eq(third_gm.autosave_enabled, false, "выключенное автосохранение сохраняется и восстанавливается")
+	third_gm.execute("set_autosave", {"enabled": true}, null)
+	_check_eq(third_gm.autosave_enabled, true, "автосохранение снова включается командой Мастера")
 
 
 # --- 5. Конверт SliceSave, legacy и ошибки ---
@@ -410,13 +423,29 @@ func _test_encounter_roundtrip() -> void:
 	(bad_state["order"] as Array).append("enemy:99")
 	var bad_encounter: Encounter = Encounter.new()
 	_check(bad_encounter.import_state(bad_state, roster2, roster2.get_dice()) != "", "повреждённый порядок боя — ошибка импорта")
-	var missing_hero_state: Dictionary = json_state.duplicate(true)
-	for c_variant: Variant in missing_hero_state["combatants"] as Array:
-		var c_entry: Dictionary = c_variant as Dictionary
-		if str(c_entry.get("kind", "")) == "hero" and int(c_entry.get("peer_id", 0)) == 2:
-			c_entry["peer_id"] = 77
+	# Другой состав участников: герой, которого нет в текущей партии, помечается сбежавшим,
+	# бой продолжается с оставшимся героем (как при отключении игрока).
+	var roster_absent: HeroRoster = HeroRoster.new()
+	_check_eq(roster_absent.import_state(json_roster, _players([1]), 1), "", "ростер без игрока 2 импортирован")
 	var missing_encounter: Encounter = Encounter.new()
-	_check(missing_encounter.import_state(missing_hero_state, roster2, roster2.get_dice()) != "", "герой не из партии — ошибка импорта боя")
+	_check_eq(missing_encounter.import_state(json_state, roster_absent, roster_absent.get_dice()), "", "бой с героем не из партии импортируется")
+	_check_eq(missing_encounter.status_key(), "active", "бой продолжается, пока в строю есть герой из партии")
+	var absent_hero: Combatant = missing_encounter.get_combatant("hero:2")
+	_check(absent_hero != null and absent_hero.fled and absent_hero.finished, "отсутствующий герой помечен сбежавшим")
+	_check(absent_hero != null and not (missing_encounter.get_combatant("hero:1") as Combatant).fled, "герой из текущей партии остался в бою")
+	# Если в бою не осталось ни одного героя из партии — загрузка даёт поражение, а не ошибку.
+	var single_roster: HeroRoster = _helper._make_roster(6101, {2: "long_bow"})
+	var single_encounter: Encounter = Encounter.new()
+	single_encounter.turn_order_override = _helper._fixed_order(single_roster, def)
+	_check_eq(single_encounter.start(def, single_roster, single_roster.get_dice(), {2: GridMetrics.cell_center(Vector2i(-3, 0))}), "", "бой одного героя (peer 2) стартовал")
+	var single_state: Dictionary = _json_roundtrip(single_encounter.export_state()) as Dictionary
+	var other_roster: HeroRoster = HeroRoster.new()
+	_check_eq(other_roster.import_state(_json_roundtrip(single_roster.export_state()) as Dictionary, _players([1]), 1), "", "ростер с другим игроком импортирован")
+	_check_eq(other_roster.get_heroes().size(), 0, "герой отсутствующего игрока не попал в новый ростер")
+	var orphan_encounter: Encounter = Encounter.new()
+	_check_eq(orphan_encounter.import_state(single_state, other_roster, other_roster.get_dice()), "", "бой без героев из партии импортируется без ошибки")
+	_check_eq(orphan_encounter.status_key(), "ended", "без героев из партии бой завершается")
+	_check_eq(orphan_encounter.outcome, Encounter.OUTCOME_DEFEAT, "исход — поражение героев")
 
 
 # --- 7. NPC-боец в Encounter ---

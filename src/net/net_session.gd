@@ -38,6 +38,9 @@ const ENET_CHANNELS: int = 4
 const CHANNEL_MOVEMENT_INPUT: int = 1
 const CHANNEL_WORLD_SNAPSHOT: int = 2
 const WORLD_SNAPSHOT_INTERVAL: float = 1.0 / 20.0
+## M1.7+: автосохранение полного среза в отдельный слот (по таймеру и после боя); переключается Мастером.
+const AUTOSAVE_SLOT: String = "autosave"
+const AUTOSAVE_INTERVAL_SECONDS: float = 60.0
 const RPC_JOIN_REQUEST: StringName = &"_rpc_request_join"
 const RPC_SYNC_SNAPSHOT: StringName = &"_rpc_sync_snapshot"
 const RPC_JOIN_REJECTED: StringName = &"_rpc_join_rejected"
@@ -90,6 +93,11 @@ var _last_pause_emitted: bool = false
 var _npc_combat_signature: String = ""
 var _last_gm_npc_input_seq: int = 0
 var _world_snapshot_accumulator: float = 0.0
+## M1.7+: таймер автосохранения, последняя ошибка/время успешного автосохранения (диагностика и тесты).
+var _autosave_accumulator: float = 0.0
+var last_autosave_error: String = ""
+var last_autosave_msec: int = 0
+var _pending_autosave_after_combat: bool = false
 var _pending_display_name: String = ""
 var _pending_role_key: StringName = &""
 var _connect_attempt_id: int = 0
@@ -111,6 +119,12 @@ func _physics_process(delta: float) -> void:
 		# Бой пошаговый: таймер хода тикает, если Мастер не поставил общую паузу.
 		_encounter.step(delta)
 	if not gm_paused:
+		# M1.7+: автосохранение среза по таймеру (в том числе во время боя; на паузе Мастера не пишется).
+		if _gm != null and _gm.autosave_enabled:
+			_autosave_accumulator += delta
+			if _autosave_accumulator >= AUTOSAVE_INTERVAL_SECONDS:
+				_autosave_accumulator = 0.0
+				autosave_now()
 		# Аура боя: свободные герои (вне боя) продолжают ходить в реальном времени, пока идёт бой;
 		# участники боя стоят (их ввод обнуляется в _apply_move_input). Пауза Мастера замораживает всех.
 		_movement_sim.step(delta)
@@ -268,6 +282,10 @@ func start_session() -> void:
 	_npc_combat_signature = ""
 	_last_pause_emitted = false
 	_last_gm_npc_input_seq = 0
+	_autosave_accumulator = 0.0
+	last_autosave_error = ""
+	last_autosave_msec = 0
+	_pending_autosave_after_combat = false
 	latest_world_info = {}
 	latest_gm = {}
 	_server_broadcast_snapshot()
@@ -409,6 +427,21 @@ func load_game(slot: String = "quick") -> String:
 	return error
 
 
+## Автосохранение полного среза в слот «autosave» (только хост; учитывает переключатель Мастера).
+## Возвращает "" при успехе/если автосохранение выключено или сессия не активна, иначе текст ошибки.
+func autosave_now() -> String:
+	if mode != Mode.HOST or phase != Phase.IN_SESSION or _session_service == null:
+		return ""
+	if _gm != null and not _gm.autosave_enabled:
+		last_autosave_error = ""
+		return ""
+	var error: String = _save_slice(AUTOSAVE_SLOT)
+	last_autosave_error = error
+	if error.is_empty():
+		last_autosave_msec = Time.get_ticks_msec()
+	return error
+
+
 ## Собрать JSON-совместимое состояние среза: метаданные сессии, A-Life, ростер героев,
 ## позиции, бой (если был/идёт) и состояние Мастера.
 func export_slice_state() -> Dictionary:
@@ -502,6 +535,8 @@ func _load_slice(slot: String) -> String:
 	_npc_combat_signature = ""
 	_last_gm_npc_input_seq = 0
 	_world_snapshot_accumulator = 0.0
+	_autosave_accumulator = 0.0
+	_pending_autosave_after_combat = false
 	# Метаданные сессии: сид/мир из сохранения (для legacy-сейва M1.6 сид берём из A-Life).
 	if not bool(meta.get("legacy", false)) and meta.has("world_seed"):
 		_session_service.world_seed = int(meta.get("world_seed", _session_service.world_seed))
@@ -1288,12 +1323,17 @@ func _on_encounter_changed() -> void:
 			_trigger_consumed = true
 		if not _encounter_outcome_emitted:
 			_encounter_outcome_emitted = true
+			_pending_autosave_after_combat = true
 			EventBus.encounter_ended.emit(hash(_encounter.encounter_id), StringName(_encounter.outcome))
 			_update_pause_signal()
 		_broadcast_world_snapshot()
 	_broadcast_encounter()
 	_broadcast_hero_roster()
 	_broadcast_gm_snapshot()
+	# M1.7+: автосохранение после завершения боя (включается/выключается Мастером).
+	if _pending_autosave_after_combat:
+		_pending_autosave_after_combat = false
+		autosave_now()
 
 
 func _encounter_id_definition_oneshot() -> bool:
@@ -1418,6 +1458,7 @@ func _build_gm_snapshot() -> Dictionary:
 		"reaction": _gm.last_reaction.duplicate(true),
 		"last_result": _gm.last_result,
 		"paused": _gm.paused,
+		"autosave_enabled": _gm.autosave_enabled,
 		"possessed": _world.get_possessed_npc_id() if _world != null else "",
 	}
 
@@ -1628,6 +1669,10 @@ func _reset_connection() -> void:
 	_npc_combat_signature = ""
 	_last_pause_emitted = false
 	_last_gm_npc_input_seq = 0
+	_autosave_accumulator = 0.0
+	last_autosave_error = ""
+	last_autosave_msec = 0
+	_pending_autosave_after_combat = false
 	latest_world_snapshot = {}
 	latest_hero_roster = {}
 	latest_encounter = {}

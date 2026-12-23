@@ -2176,7 +2176,9 @@ func import_state(data: Dictionary, roster: HeroRoster, dice: KnaveDice) -> Stri
 		for cell_variant: Variant in raw_blocked as Array:
 			_extra_blocked_cells.append(_array_to_cell(cell_variant))
 	_blocked_base = CombatGrid.make_blocked(_extra_blocked_cells)
-	# Участники.
+	# Участники. Герой из сохранения, которого нет среди текущих участников сессии,
+	# не ломает загрузку: он считается покинувшим бой (см. ниже, как при отключении игрока).
+	var missing_hero_ids: Array[String] = []
 	var raw_combatants: Variant = data.get("combatants", [])
 	if raw_combatants is Array:
 		for c_variant: Variant in raw_combatants as Array:
@@ -2186,7 +2188,7 @@ func import_state(data: Dictionary, roster: HeroRoster, dice: KnaveDice) -> Stri
 			if c.id.is_empty() or _combatants.has(c.id):
 				return "Повреждённый идентификатор участника боя"
 			if c.is_hero() and roster.get_hero(c.peer_id) == null:
-				return "Герой из сохранения не найден в партии: %s" % c.id
+				missing_hero_ids.append(c.id)
 			_combatants[c.id] = c
 	var raw_order: Variant = data.get("order", [])
 	if raw_order is Array:
@@ -2255,6 +2257,22 @@ func import_state(data: Dictionary, roster: HeroRoster, dice: KnaveDice) -> Stri
 		for roll_variant: Variant in raw_rolls as Array:
 			if roll_variant is Dictionary:
 				_rolls.append(KnaveDice.decode_roll(roll_variant as Dictionary))
+	# Герои, которых нет в текущей партии (другой состав участников / отключившийся игрок):
+	# помечаются сбежавшими, как при отключении; при необходимости ход передаётся дальше/бой завершается.
+	if status == Status.ACTIVE and not missing_hero_ids.is_empty():
+		for c_id: String in missing_hero_ids:
+			var missing: Combatant = _combatants[c_id] as Combatant
+			if missing.fled:
+				continue
+			missing.fled = true
+			missing.finished = true
+			missing.movement_left = 0
+			_log_add("fled", "%s покидает бой (игрок не в партии)." % missing.display_name, missing.id)
+		_check_end_conditions()
+		if status == Status.ACTIVE:
+			var active_now: Combatant = get_active_combatant()
+			if active_now == null or active_now.is_out():
+				_advance_turn()
 	return ""
 
 

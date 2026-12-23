@@ -34,6 +34,8 @@ const STUNT_STATE_LABELS: Dictionary = {
 	"disarm": "обезоружен",
 	"asleep": "спит",
 }
+## M1.7+: слоты полного сохранения/загрузки, доступные в GM-консоли.
+const SAVE_SLOTS: Array[String] = ["quick", "slot_1", "slot_2", "slot_3", "autosave"]
 
 ## Ссылка на WorldScene (для клетки спавна в центре камеры); задаётся WorldScene при создании.
 var world: Node = null
@@ -74,6 +76,8 @@ var _arbiter_result_label: Label = null
 # Вкладка «Симуляция»
 var _sim_status_label: Label = null
 var _pause_check: CheckButton = null
+var _autosave_check: CheckButton = null
+var _save_slot_option: OptionButton = null
 var _possession_label: Label = null
 var _release_button: Button = null
 var _message_edit: LineEdit = null
@@ -381,6 +385,16 @@ func _build_simulation_tab() -> Control:
 
 	column.add_child(HSeparator.new())
 	column.add_child(_make_label("Сохранение и загрузка среза (M1.7)", 13, COLOR_TITLE))
+	var slot_row: HBoxContainer = HBoxContainer.new()
+	slot_row.add_theme_constant_override("separation", 6)
+	column.add_child(slot_row)
+	slot_row.add_child(_make_label("Слот:", 12, COLOR_MUTED))
+	_save_slot_option = _make_option()
+	_save_slot_option.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	for slot_name: String in SAVE_SLOTS:
+		_add_option_item(_save_slot_option, "%s (user://saves/%s.json)" % [slot_name, slot_name], slot_name)
+	_save_slot_option.select(0)
+	slot_row.add_child(_save_slot_option)
 	var save_row: HBoxContainer = HBoxContainer.new()
 	save_row.add_theme_constant_override("separation", 6)
 	column.add_child(save_row)
@@ -388,7 +402,12 @@ func _build_simulation_tab() -> Control:
 	save_row.add_child(save_button)
 	var load_button: Button = _make_button("Загрузить мир", _on_load_world_pressed)
 	save_row.add_child(load_button)
-	column.add_child(_make_wrapped("Слот «quick» (user://saves/quick.json): герои и инвентари, ростер, позиции, активный бой и пауза, A-Life-срез (часы, L1/L2-записи NPC, отряды-токены, smart objects) и объекты Мастера. Сохранение и загрузка доступны и во время боя; загрузка применяется к текущим участникам сессии и снимает вселение.", 11, COLOR_MUTED))
+	_autosave_check = CheckButton.new()
+	_autosave_check.text = "Автосохранение (autosave)"
+	_autosave_check.add_theme_font_size_override("font_size", 12)
+	_autosave_check.toggled.connect(_on_autosave_toggled)
+	column.add_child(_autosave_check)
+	column.add_child(_make_wrapped("Слот хранит весь срез: герои и инвентари, ростер, позиции, активный бой и пауза, A-Life-срез (часы, L1/L2-записи NPC, отряды-токены, smart objects) и объекты Мастера. Сохранение и загрузка доступны и во время боя. Автосохранение пишет слот «autosave» раз в 60 с (без паузы Мастера) и после боя. Загрузка применяется к текущим участникам сессии и снимает вселение.", 11, COLOR_MUTED))
 
 	column.add_child(HSeparator.new())
 	column.add_child(_make_label("Сообщение игрокам:", 13, COLOR_TITLE))
@@ -744,6 +763,9 @@ func _refresh_sim_tab(info: Dictionary, gm: Dictionary) -> void:
 	var paused: bool = bool(info.get("paused", false))
 	if _pause_check.button_pressed != paused:
 		_pause_check.set_pressed_no_signal(paused)
+	var autosave_on: bool = bool(gm.get("autosave_enabled", true))
+	if _autosave_check.button_pressed != autosave_on:
+		_autosave_check.set_pressed_no_signal(autosave_on)
 	var encounter_snap: Dictionary = NetSession.latest_encounter
 	var alife: Dictionary = info.get("alife", {}) as Dictionary
 	var alife_clock: Dictionary = alife.get("clock", {}) as Dictionary
@@ -832,12 +854,23 @@ func _on_remove_pressed() -> void:
 	_schedule_refresh()
 
 
+func _selected_save_slot() -> String:
+	var slot: String = _selected_meta(_save_slot_option)
+	return slot if not slot.is_empty() else "quick"
+
+
 func _on_save_world_pressed() -> void:
-	NetSession.gm_command("save_world", {"slot": "quick"})
+	NetSession.gm_command("save_world", {"slot": _selected_save_slot()})
 
 
 func _on_load_world_pressed() -> void:
-	NetSession.gm_command("load_world", {"slot": "quick"})
+	NetSession.gm_command("load_world", {"slot": _selected_save_slot()})
+
+
+func _on_autosave_toggled(pressed: bool) -> void:
+	if not NetSession.is_in_session():
+		return
+	NetSession.gm_command("set_autosave", {"enabled": pressed})
 
 
 func _on_spawn_prop_pressed() -> void:

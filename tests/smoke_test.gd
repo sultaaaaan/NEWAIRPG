@@ -1640,6 +1640,8 @@ func _test_net_session_combat() -> void:
 		_check_eq(_bus_pause_events, 2, "пауза мира снята после боя")
 		_check(not _bus_paused, "симуляция мира снова идёт после боя")
 		_check(not NetSession.is_in_combat(), "is_in_combat() = false после боя")
+		_check(FileAccess.file_exists(SliceSave.slot_path(NetSession.AUTOSAVE_SLOT)), "M1.7+: автосохранение после боя записало слот autosave")
+		_check_eq(NetSession.last_autosave_error, "", "M1.7+: автосохранение после боя без ошибки")
 		var final_hero: Dictionary = (snap["combatants"] as Dictionary)["hero:1"] as Dictionary
 		var final_cell: Vector2i = final_hero["cell"] as Vector2i
 		var roster_hero: Dictionary = (NetSession.latest_hero_roster["heroes"] as Dictionary)[1] as Dictionary
@@ -1724,7 +1726,7 @@ func _test_slice_save_load_session() -> void:
 	var slot_combat: String = "smoke_m1_7"
 	var slot_out: String = "smoke_m1_7_out"
 	var slot_paused: String = "smoke_m1_7_paused"
-	var all_slots: Array[String] = [slot_combat, slot_out, slot_paused]
+	var all_slots: Array[String] = [slot_combat, slot_out, slot_paused, NetSession.AUTOSAVE_SLOT]
 	for slot_name: String in all_slots:
 		var old_path: String = SliceSave.slot_path(slot_name)
 		if FileAccess.file_exists(old_path):
@@ -1759,6 +1761,18 @@ func _test_slice_save_load_session() -> void:
 	# Сохранение вне боя (герой, позиция, A-Life, без боя).
 	_check_eq(NetSession.save_game(slot_out), "", "save/load: сохранение вне боя без ошибки")
 	_check(FileAccess.file_exists(SliceSave.slot_path(slot_out)), "save/load: файл небоевого сохранения создан")
+	# M1.7+: автосохранение в отдельный слот и переключатель автосохранения.
+	var autosave_path: String = SliceSave.slot_path(NetSession.AUTOSAVE_SLOT)
+	_check_eq(NetSession.autosave_now(), "", "save/load: автосохранение записывает слот autosave")
+	_check(FileAccess.file_exists(autosave_path), "save/load: файл автосохранения создан")
+	_check(NetSession.last_autosave_msec > 0, "save/load: время успешного автосохранения зафиксировано")
+	var gm_auto: GmService = NetSession.get("_gm") as GmService
+	gm_auto.autosave_enabled = false
+	if FileAccess.file_exists(autosave_path):
+		DirAccess.remove_absolute(ProjectSettings.globalize_path(autosave_path))
+	_check_eq(NetSession.autosave_now(), "", "save/load: выключенное автосохранение не пишет файл")
+	_check(not FileAccess.file_exists(autosave_path), "save/load: при выключенном автосохранении файл не создаётся")
+	gm_auto.autosave_enabled = true
 	# Принудительный бой, ждём ход героя, меняем экипировку и тратим действие.
 	_check(NetSession.start_encounter("goblin_patrol"), "save/load: бой начат")
 	var encounter_a: Encounter = NetSession.get("_encounter") as Encounter
